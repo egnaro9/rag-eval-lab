@@ -3,7 +3,13 @@
   // Pinned so a deploy cannot land in the wrong Cloudflare account.
   // This is erik.hill0987@gmail.com.
   "account_id": "4705fd918037663060a5d81780fac669",
-  "main": "entry.py",
+  // In src/, not next to this file. wrangler uploads every .py and .txt under
+  // the entry point's directory, and worker/ also holds .venv (build.sh) and
+  // .venv-workers (pywrangler): with the entry here, both shipped as Worker
+  // modules beside python_modules, about three times the bundle, none of it in
+  // the deploy's dependency record. python_modules is still found next to this
+  // file. Measured with `wrangler deploy --dry-run --outdir`, 2026-10-20.
+  "main": "src/entry.py",
   "compatibility_date": "2026-09-01",
   "compatibility_flags": ["python_workers"],
   // Custom domain on the erikhill.dev zone, which lives in this same account.

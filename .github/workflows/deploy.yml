@@ -1,0 +1,360 @@
+name: deploy
+
+# The deploy button for https://rag-eval-lab.erikhill.dev (worker/, Cloudflare
+# Workers). workflow_dispatch and nothing else, so it can be pressed from the GitHub
+# mobile app and is only ever pressed by a person. No push trigger: main moving is
+# not a decision to ship, and ci.yml already runs on every push. No schedule: a
+# deploy nobody asked for would re-resolve the unpinned dependencies below on a day
+# nobody is watching.
+on:
+  workflow_dispatch:
+
+# contents: read for the checkout, actions: read for the ci-run lookup, and nothing
+# else. The job talks to Cloudflare with its own token and never writes to GitHub.
+permissions:
+  contents: read
+  actions: read
+
+# Two deploys never overlap: a second press waits for the first. cancel-in-progress
+# is false because killing a run midway can leave an upload landed with the health
+# check that would have said so never run, which is the one state worse than either
+# outcome. GitHub keeps at most ONE pending run per group, so a third press while one
+# runs and one waits replaces the waiting one, never the running one.
+concurrency:
+  group: deploy-worker
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    name: deploy the worker to rag-eval-lab.erikhill.dev
+    runs-on: ubuntu-latest
+    # THE CONTROL THAT A BRANCH CANNOT EDIT AWAY. workflow_dispatch runs the
+    # deploy.yml of whatever ref is picked in "Use workflow from", so a branch can
+    # delete the main-only check below, or weaken its own ci.yml and earn a real
+    # green run. YAML cannot stop that; a GitHub environment can. Keep
+    # CLOUDFLARE_API_TOKEN as a secret of the "production" environment, not of
+    # the repo, and set that environment's deployment branches to main only.
+    # Then a run from any other ref never receives the token at all.
+    environment: production
+    # A normal run is a few minutes: build, Pyodide resolve, upload, and at most
+    # about six minutes of health polling (18 tries, 10s apart, 10s timeout each).
+    # 20 leaves headroom without letting a hung npx or upload hold the concurrency
+    # group, and every press queued behind it, for the six-hour default.
+    timeout-minutes: 20
+    steps:
+      # First, before checkout or any install, so a missing token costs seconds
+      # rather than a full build that dies at the last step with an auth error from
+      # wrangler. The token is tested as a variable and never printed; nothing in
+      # this job turns on `set -x`, for the same reason. Whitespace counts as empty:
+      # a secret pasted as a bare newline is missing in every way that matters.
+      - name: Refuse early if CLOUDFLARE_API_TOKEN is not set
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+        run: |
+          set -euo pipefail
+          if [ -z "${CLOUDFLARE_API_TOKEN:-}" ] || [ -z "${CLOUDFLARE_API_TOKEN//[[:space:]]/}" ]; then
+            echo "::error title=CLOUDFLARE_API_TOKEN is not set::The secret CLOUDFLARE_API_TOKEN is missing or empty, so this run has nothing to deploy with. Create a Cloudflare API token in the account erik.hill0987 from the \"Edit Cloudflare Workers\" template (https://dash.cloudflare.com/profile/api-tokens). Then in ${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/settings/environments open (or create) \"production\", set Deployment branches to main only, add the token there as the environment secret CLOUDFLARE_API_TOKEN, and press deploy again."
+            exit 1
+          fi
+          echo "CLOUDFLARE_API_TOKEN is set."
+
+      # Ships only a commit that ci has passed. The rule, and why each part of it:
+      #   - Runs of the ci.yml FILE for this exact sha. The file, not the display
+      #     name, because a name is not unique and a path is.
+      #   - Only push and workflow_dispatch runs count. Those check out head_sha
+      #     itself. A pull_request run reports the PR head as head_sha but tests the
+      #     merge commit refs/pull/N/merge, which is different code, so its verdict
+      #     is not a verdict on this commit.
+      #   - Any unfinished run refuses, not only the newest. A run still being
+      #     computed for this commit is a verdict not yet given; waiting costs
+      #     minutes, deploying ahead of a failure costs the live service.
+      #   - Otherwise the MOST RECENT run must have concluded success, ordered by
+      #     run_started_at, which GitHub resets on a re-run, and a re-run's
+      #     conclusion replaces the earlier attempt's. So a later failed re-run
+      #     blocks, and so does a newer failing dispatch, even after an older green
+      #     run. "Any success ever" would let a known failure ship on old evidence.
+      #   - Cancelled and skipped are not success. Re-run ci for this commit.
+      - name: Refuse unless ci passed on this exact commit
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+
+          # MAIN, AND ONLY ITS CURRENT HEAD. Re-running an old deploy run reuses
+          # that run's commit and that commit's deploy.yml, and its ci is still
+          # green, so every check below passed and production silently rolled
+          # back. /healthz cannot notice: the version is 0.1.0 on every commit. The
+          # ref check is a guard against picking the wrong branch by accident; a
+          # branch could delete it, which is why the production environment above
+          # is the real control.
+          if [ "$GITHUB_REF" != "refs/heads/main" ]; then
+            echo "::error title=Deploys come from main only::This run is for ${GITHUB_REF}. Press Run workflow with main selected under Use workflow from."
+            exit 1
+          fi
+          if ! head=$(gh api "repos/${GITHUB_REPOSITORY}/git/ref/heads/main" --jq .object.sha); then
+            echo "::error title=Could not read main's head::gh api git/ref/heads/main failed (see above), so it is unknown whether ${GITHUB_SHA} is still current."
+            exit 1
+          fi
+          if [ "$head" != "$GITHUB_SHA" ]; then
+            echo "::error title=Not main's current head::This run is for ${GITHUB_SHA} but main is at ${head}. Re-running an old deploy would roll production back. Press Run workflow fresh to deploy main as it is now."
+            exit 1
+          fi
+          echo "${GITHUB_SHA} is main's current head."
+
+          api="repos/${GITHUB_REPOSITORY}/actions/workflows/ci.yml/runs?head_sha=${GITHUB_SHA}&per_page=100"
+          if ! page=$(gh api "$api"); then
+            echo "::error::Could not list ci runs for ${GITHUB_SHA} (GET ${api}). This job needs permissions: actions: read."
+            exit 1
+          fi
+          # One commit does not get a hundred ci runs, but judging on a partial
+          # list would be a silent wrong answer, so say so instead.
+          total=$(jq '.total_count' <<<"$page")
+          listed=$(jq '.workflow_runs | length' <<<"$page")
+          if [ "$total" -gt "$listed" ]; then
+            echo "::error::${total} ci runs exist for ${GITHUB_SHA} but only ${listed} were listed; refusing to judge on a partial list."
+            exit 1
+          fi
+          runs=$(jq '[.workflow_runs[] | select(.event == "push" or .event == "workflow_dispatch")]' <<<"$page")
+          if [ "$(jq 'length' <<<"$runs")" -eq 0 ]; then
+            echo "::error::No push or workflow_dispatch ci run exists for ${GITHUB_SHA}, so nothing says this commit works (pull_request runs test a merge commit and do not count). Run ci on this ref (Actions, ci, Run workflow), wait for it to pass, then press deploy again."
+            exit 1
+          fi
+          unfinished=$(jq -r '.[] | select(.status != "completed") | "  \(.status): \(.html_url)"' <<<"$runs")
+          if [ -n "$unfinished" ]; then
+            echo "::error::ci is still running for ${GITHUB_SHA}. Press deploy again once it has finished."
+            echo "$unfinished"
+            exit 1
+          fi
+          latest=$(jq 'sort_by(.run_started_at // .created_at) | last' <<<"$runs")
+          conclusion=$(jq -r '.conclusion' <<<"$latest")
+          url=$(jq -r '.html_url' <<<"$latest")
+          if [ "$conclusion" != "success" ]; then
+            echo "::error::The most recent ci run for ${GITHUB_SHA} concluded ${conclusion}, not success: ${url}"
+            exit 1
+          fi
+          accepted=$(jq -r '"ci run \(.id) attempt \(.run_attempt) (\(.event), started \(.run_started_at // .created_at)) concluded success"' <<<"$latest")
+          echo "Accepted: ${accepted}"
+          echo "  ${url}"
+          echo "Accepted ${accepted} for commit ${GITHUB_SHA}: ${url}" >> "$GITHUB_STEP_SUMMARY"
+
+      # ref is the sha the guard above just judged. The default would be the same
+      # commit today; spelling it out means the gate and the deploy cannot drift
+      # apart. persist-credentials: false because nothing here pushes, and this job
+      # fetches and runs wrangler from npm, so the token has no business sitting in
+      # .git/config while it does.
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      # uv is left at setup-uv's default, the latest release, on purpose. workers-py
+      # is unpinned and enforces a minimum uv of its own: measured 2026-10-20,
+      # workers-py 1.17.8 refused to run under uv 0.11.32 with "uv version at least
+      # 0.12.3 required". Pinning uv while workers-py floats would turn the next
+      # workers-py release into a deploy failure. No cache: build.sh deletes and
+      # regenerates worker/uv.lock every time, so there is no committed lockfile to
+      # key one on, and a deploy should resolve from the index, not from a cache.
+      - uses: astral-sh/setup-uv@v7
+        with:
+          enable-cache: false
+      # pywrangler drives wrangler through `npx --yes wrangler`, unpinned, so npm
+      # fetches the current wrangler at deploy time; its banner at the top of the
+      # Deploy step's log names the version. 22 is the Node this was validated
+      # against locally (wrangler 4.151.2 ran under it).
+      - uses: actions/setup-node@v7
+        with:
+          node-version: "22"
+
+      # Exactly as the repo documents it: worker/build.sh rebuilds the wheel AND
+      # re-locks. Rebuilding alone leaves uv.lock pinning the old wheel's hash and
+      # every `uv run` then dies on a hash mismatch (see worker/pyproject.toml).
+      - name: Build the wheel and re-lock (worker/build.sh)
+        run: |
+          set -euo pipefail
+          python -m pip install build
+          bash worker/build.sh
+
+      # workers-py and fastapi are unpinned in worker/pyproject.toml, and build.sh
+      # deletes both lockfiles before every build, so each press resolves them
+      # afresh: two deploys of the SAME commit can ship different code. This record
+      # is the only place that says what a given deploy actually shipped.
+      #
+      # It lists worker/python_modules, not `uv pip freeze` or `uv export --frozen`.
+      # Those describe worker/.venv and uv.lock, the HOST environment, resolved for
+      # CPython from PyPI. pywrangler (workers-py 1.17.8, read 2026-10-20) resolves
+      # the worker separately, for a Pyodide interpreter against index.pyodide.org,
+      # into worker/pylock.toml, installs that into worker/python_modules, and
+      # python_modules is what wrangler uploads. The two resolutions can disagree: a
+      # compiled package such as pydantic-core has to come as a Pyodide build, so its
+      # version is whatever that index carries, not whatever PyPI has.
+      #
+      # `pywrangler deploy` below re-syncs only if pyproject.toml or pylock.toml is
+      # newer than this sync, and even then pylock.toml pins the same versions, so
+      # the record and the upload agree.
+      - name: Resolve the Pyodide bundle and record exactly what will ship
+        id: deps
+        run: |
+          set -euo pipefail
+          (cd worker && uv run pywrangler sync)
+          short_sha="${GITHUB_SHA:0:7}"
+          out="worker-deps-${short_sha}.txt"
+          python - "$out" <<'PY'
+          import hashlib
+          import importlib.metadata as md
+          import os
+          import pathlib
+          import re
+          import sys
+
+          out = pathlib.Path(sys.argv[1])
+          modules = pathlib.Path("worker/python_modules")
+          pins = sorted({
+              (re.sub(r"[-_.]+", "-", d.metadata["Name"]).lower(), d.version)
+              for d in md.distributions(path=[str(modules)])
+          })
+          if not pins:
+              print(f"::error::{modules} holds no installed distributions, so there is "
+                    "nothing to record and nothing that should be deployed.")
+              sys.exit(1)
+          lines = [
+              f"# rag-eval-lab worker bundle for commit {os.environ['GITHUB_SHA']}",
+              f"# source: {modules} (the Pyodide install pywrangler uploads)",
+          ]
+          # Every ragevallab build is 0.1.0, so the pin alone cannot tell two builds
+          # apart. The wheel's hash can.
+          for wheel in sorted(pathlib.Path("worker/dist").glob("*.whl")):
+              digest = hashlib.sha256(wheel.read_bytes()).hexdigest()
+              lines.append(f"# {wheel.name} sha256 {digest}")
+          lines += [f"{name}=={version}" for name, version in pins]
+          out.write_text("\n".join(lines) + "\n")
+          PY
+          cat "$out"
+          {
+            echo "### What this deploy ships (${short_sha})"
+            echo
+            echo '```'
+            cat "$out"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+          echo "short_sha=${short_sha}" >> "$GITHUB_OUTPUT"
+          echo "file=${out}" >> "$GITHUB_OUTPUT"
+
+      # WHAT WRANGLER WOULD UPLOAD, CHECKED BEFORE IT DOES. wrangler uploads every
+      # .py and .txt under the entry point's directory. With the entry at
+      # worker/entry.py that swept in worker/.venv and worker/.venv-workers, about
+      # 2,700 extra files and three times the bundle, none of them in the record
+      # above. The entry now lives in worker/src/, and this dry run is what keeps
+      # it that way: anything at the top of the bundle besides the entry point,
+      # python_modules and wrangler's own README refuses the deploy. No token is
+      # needed for a dry run. The file listing joins the uploaded record.
+      - name: Refuse if the bundle would ship anything but the entry point and python_modules
+        id: bundle
+        run: |
+          set -euo pipefail
+          out="${RUNNER_TEMP}/bundle"
+          (cd worker && npx --yes wrangler deploy --dry-run --outdir "$out")
+          extra=$(find "$out" -mindepth 1 -maxdepth 1 -printf '%f\n' | grep -vxE 'entry\.py|python_modules|README\.md' || true)
+          if [ -n "$extra" ]; then
+            echo "::error title=Unexpected files in the Worker bundle::wrangler would also upload: $(tr '\n' ' ' <<<"$extra"). Keep the entry point in worker/src/ so the build venvs stay out of the upload."
+            exit 1
+          fi
+          list="worker-bundle-${GITHUB_SHA:0:7}.txt"
+          (cd "$out" && find . -type f | sort) > "$list"
+          echo "bundle: $(wc -l < "$list") files, nothing outside entry.py and python_modules"
+          echo "file=${list}" >> "$GITHUB_OUTPUT"
+
+      # Uploaded BEFORE the deploy, so a deploy that fails midway still leaves the
+      # record of what it tried to ship. pylock.toml rides along because it carries
+      # the hashes and wheel URLs the list cannot. The attempt number is in the
+      # name because re-running the job uploads again, and an artifact name can be
+      # used only once per workflow run.
+      - name: Upload the dependency record
+        uses: actions/upload-artifact@v7
+        with:
+          name: worker-deps-${{ steps.deps.outputs.short_sha }}-attempt${{ github.run_attempt }}
+          path: |
+            ${{ steps.deps.outputs.file }}
+            ${{ steps.bundle.outputs.file }}
+            worker/pylock.toml
+          if-no-files-found: error
+
+      # account_id is pinned in worker/wrangler.jsonc so a deploy cannot land in the
+      # wrong Cloudflare account. CLOUDFLARE_ACCOUNT_ID is deliberately not set here:
+      # a second source for that value is a second thing to get wrong.
+      - name: Deploy
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+        run: cd worker && uv run pywrangler deploy
+
+      # The expected version is [project].version from pyproject.toml, read here at
+      # run time and never typed into this file. /healthz reports
+      # ragevallab.__version__, which ragevallab/__init__.py hard-codes separately,
+      # and nothing keeps the two in step. A bump that edits one and not the other
+      # ships a service that reports the wrong version, and this check is exactly
+      # what catches it: that case never passes, however long it retries.
+      #
+      # Retried because a fresh deploy can take a little while to serve everywhere.
+      # Bounded because "eventually" is not a result.
+      #
+      # What it cannot prove: that THIS upload is the one serving. /healthz carries
+      # no commit, so every commit at the same version answers alike. The Deploy
+      # step's exit status is the evidence the upload landed; this is the evidence
+      # the service is up and agrees with the repo about what it is.
+      - name: The live service answers /healthz with pyproject's version
+        env:
+          HEALTHZ_URL: https://rag-eval-lab.erikhill.dev/healthz
+          ATTEMPTS: "18"
+          DELAY_SECONDS: "10"
+        run: |
+          python - <<'PY'
+          import json
+          import os
+          import sys
+          import time
+          import tomllib
+          import urllib.error
+          import urllib.request
+
+          with open("pyproject.toml", "rb") as f:
+              want = tomllib.load(f)["project"]["version"]
+          url = os.environ["HEALTHZ_URL"]
+          attempts = int(os.environ["ATTEMPTS"])
+          delay = float(os.environ["DELAY_SECONDS"])
+          expected = {"status": "ok", "version": want}
+          print(f"expecting 200 {json.dumps(expected)} from {url}")
+
+          # A named User-Agent, because Python's default one is the kind Cloudflare's
+          # bot checks can challenge, and a challenge page would read as the service
+          # being down when it is not.
+          headers = {
+              "User-Agent": "rag-eval-lab-deploy-check (+https://github.com/egnaro9/rag-eval-lab)",
+              "Cache-Control": "no-cache",
+          }
+          last = "no attempt was made"
+          for attempt in range(1, attempts + 1):
+              try:
+                  req = urllib.request.Request(url, headers=headers)
+                  with urllib.request.urlopen(req, timeout=10) as resp:
+                      status, body = resp.status, resp.read()
+                  data = json.loads(body)
+                  if (status == 200 and isinstance(data, dict)
+                          and data.get("status") == "ok" and data.get("version") == want):
+                      print(f"attempt {attempt}/{attempts}: OK, {json.dumps(data)}")
+                      sys.exit(0)
+                  last = f"HTTP {status}, body {body[:300]!r}"
+              except urllib.error.HTTPError as e:
+                  last = f"HTTP {e.code}"
+              except (urllib.error.URLError, OSError, ValueError) as e:
+                  last = f"{type(e).__name__}: {e}"
+              print(f"attempt {attempt}/{attempts}: {last}")
+              if attempt < attempts:
+                  time.sleep(delay)
+
+          print(f"::error::{url} never answered 200 {json.dumps(expected)} in {attempts} "
+                f"attempts. Last answer: {last}. If it answered ok with a different version, "
+                "either this deploy did not land or ragevallab/__init__.py's __version__ "
+                "disagrees with [project].version in pyproject.toml.")
+          sys.exit(1)
+          PY
