@@ -25,8 +25,11 @@ DATABASE_URL is read from the environment and never logged, never printed,
 never passed as an argument. Do not add a --database-url flag: a connection
 string on a command line lands in shell history and in CI logs.
 
-Exits 0 and does nothing when neither a key nor a DATABASE_URL is set: forks
-and pull requests don't get secrets, and that's a skip, not a failure.
+Exit codes: --url with no EVAL_HISTORY_WRITE_KEY exits 0 and posts nothing (forks
+and pull requests get no secrets). --db with no DATABASE_URL exits 1, because its
+only caller runs on main, where the secret must exist. Any 2xx response counts as
+stored and is never re-posted. Server responses are printed truncated, with the
+write key redacted, since a misbehaving server may echo it back.
 """
 from __future__ import annotations
 
@@ -40,7 +43,7 @@ import urllib.request
 
 # The free tier sleeps after ~15 minutes idle and takes ~30-50s to wake, so the
 # first attempt is expected to be slow or to fail outright. Retrying is not
-# papering over flakiness — it's the documented behaviour of the host.
+# papering over flakiness; it's the documented behaviour of the host.
 TIMEOUT = 90
 ATTEMPTS = 3
 BACKOFF = 20
@@ -59,6 +62,13 @@ def post(url: str, key: str, payload: dict) -> tuple[int, str]:
     except urllib.error.HTTPError as e:
         # A 4xx is the server saying no. Retrying it would just be rude.
         return e.code, e.read().decode()
+
+
+def _safe(body: str, key: str, limit: int = 300) -> str:
+    """A server body fit for a CI log: the key redacted, length bounded."""
+    if key:
+        body = body.replace(key, "[redacted]")
+    return body if len(body) <= limit else body[:limit] + f"... ({len(body)} chars)"
 
 
 def _loud(msg: str) -> None:
@@ -106,7 +116,8 @@ def write_direct(payload: dict) -> int:
         from sqlalchemy.orm import Session
     except ImportError as e:
         _loud(f"--db needs eval-history installed: {e}")
-        print("    pip install 'evalhistory @ git+https://github.com/egnaro9/eval-history'",
+        print("    pip install 'evalhistory @ git+https://github.com/egnaro9/eval-history@"
+              "86dfeea8a5a2f91e6650f9c7de45ea3e871d0b0f'",
               file=sys.stderr)
         return 1
 
@@ -121,7 +132,14 @@ def write_direct(payload: dict) -> int:
             run = ingest(db, RunIn.model_validate(payload))
             print(f"stored: {run.id}  ({payload.get('label')})")
     except Exception as e:                       # noqa: BLE001 - report loudly, then fail
-        _loud(f"{type(e).__name__}: {e}")
+        # A driver or URL-parse error can quote the connection string; never let it reach a log.
+        msg = _safe(str(e), url)
+        try:
+            from urllib.parse import urlsplit
+            pw = urlsplit(url).password
+        except ValueError:
+            pw = None
+        _loud(f"{type(e).__name__}: {_safe(msg, pw or '')}")
         return 1
     return 0
 
@@ -140,7 +158,8 @@ def main() -> int:
         print("need --db or --url", file=sys.stderr)
         return 2
 
-    payload = json.load(open(args.file))
+    with open(args.file, encoding="utf-8") as fh:
+        payload = json.load(fh)
     if args.label:
         payload["label"] = args.label[:200]
     if args.git_sha:
@@ -163,17 +182,22 @@ def main() -> int:
         except Exception as e:                       # noqa: BLE001 - report, then retry
             status, body = 0, f"{type(e).__name__}: {e}"
 
-        if status == 201:
-            print(f"stored: {json.loads(body)['id']}  ({payload.get('label')})")
+        if 200 <= status < 300:
+            # Stored. Re-posting a 200 as a failure could only create duplicate rows.
+            try:
+                rid = json.loads(body).get("id", "?")
+            except (ValueError, AttributeError):
+                rid = "?"
+            print(f"stored: {_safe(str(rid), key, 80)}  ({payload.get('label')})")
             return 0
         if 400 <= status < 500:
-            print(f"refused with {status}: {body}", file=sys.stderr)
+            print(f"refused with {status}: {_safe(body, key)}", file=sys.stderr)
             return 1                                 # our fault; retrying won't fix it
 
-        print(f"attempt {attempt}/{ATTEMPTS} failed ({status or 'no response'}): {body[:120]}",
-              file=sys.stderr)
+        print(f"attempt {attempt}/{ATTEMPTS} failed ({status or 'no response'}): "
+              f"{_safe(body, key, 120)}", file=sys.stderr)
         if attempt < ATTEMPTS:
-            print(f"  waiting {BACKOFF}s — the free tier is probably still waking up",
+            print(f"  waiting {BACKOFF}s; a sleeping host may still be waking up",
                   file=sys.stderr)
             time.sleep(BACKOFF)
 

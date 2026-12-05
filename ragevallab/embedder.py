@@ -3,7 +3,7 @@
 The default `TfidfEmbedder` is pure-Python (stdlib only): it fits an
 IDF table on a corpus and produces sparse TF-IDF vectors represented as
 ``dict[str, float]``. It is fully deterministic, which is exactly what an
-*eval* harness wants — the same input always yields the same vector, so
+*eval* harness wants: the same input always yields the same vector, so
 metric numbers are reproducible and CI never flakes.
 
 `OpenAIEmbedder` is an optional dense embedder used only when

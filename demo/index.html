@@ -3,8 +3,8 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<meta name="description" content="rag-eval-lab running live in your browser — a real RAG eval harness that catches hallucinations. Try to fool it.">
-<title>rag-eval-lab — running in your browser</title>
+<meta name="description" content="rag-eval-lab running live in your browser: a deterministic RAG eval harness that flags answers whose words are not in the retrieved context. See what it catches and what it misses.">
+<title>rag-eval-lab: running in your browser</title>
 <style>
   :root {
     --ink:#0e1316; --panel:#141c21; --raised:#1b252b;
@@ -60,7 +60,9 @@
   .card .v{font-size:1.5rem; font-weight:650; margin-top:4px; font-family:var(--mono)}
   .good{color:var(--teal)} .warn{color:var(--amber-ink)} .bad{color:var(--red)}
 
-  table{width:100%; border-collapse:collapse; font-size:13.5px; margin-top:18px}
+  .table-wrap{overflow-x:auto; max-width:100%; margin-top:18px; -webkit-overflow-scrolling:touch}
+  table{width:100%; min-width:520px; border-collapse:collapse; font-size:13.5px}
+  td{overflow-wrap:anywhere}
   th,td{text-align:left; padding:9px 8px; border-bottom:1px solid var(--line); vertical-align:top}
   th{color:var(--fg-faint); font-family:var(--mono); font-size:10.5px; text-transform:uppercase; letter-spacing:.06em}
   tr.flagged{background:var(--red-soft)}
@@ -98,14 +100,14 @@
   <header>
     <div class="eye">Live in your browser</div>
     <h1>rag-eval-lab</h1>
-    <p class="lede">This page <b>pip-installs the real package and runs it in your browser</b> — no server, no API key, nothing mocked. The same Python that runs in CI is executing here, in WebAssembly, on your machine.</p>
+    <p class="lede">This page <b>pip-installs the real package and runs it in your browser</b>: no server, no API key, nothing mocked. It installs the wheel CI built and tested, with the exact gradecore version the package pins, and runs it in WebAssembly on your machine.</p>
     <div class="status" id="status"><span class="dot"></span><span id="statusText">Booting Python…</span></div>
   </header>
 
   <section>
     <div class="label">// Part 1</div>
     <h2>Run the eval suite</h2>
-    <p class="intro">Six questions against a small corpus. Five are answered honestly by the retriever; the last one is a <strong>planted hallucination</strong>. The harness should catch exactly one. This writes a real <code>eval_run.json</code> — the same artifact the CLI produces — and you can send it straight to the <a href="https://egnaro9.github.io/eval-dashboard/">dashboard</a> when it's done.</p>
+    <p class="intro">Six questions against a small corpus. Five are answered by the extractive retriever, and one of those five is <strong>wrong</strong>: "What is the largest planet?" gets Saturn's chunk. It is copied from its own context, so faithfulness cannot see the error, and the run labels it KNOWN WRONG. The sixth is a <strong>planted hallucination</strong>, and the harness flags exactly that one. This writes a real <code>eval_run.json</code>, the same artifact the CLI produces, and you can send it straight to the <a href="https://egnaro9.github.io/eval-dashboard/">dashboard</a> when it's done.</p>
     <button id="runEval" disabled>▶ Run the eval</button>
     <pre class="console" id="evalOut"></pre>
     <div class="cards" id="evalCards"></div>
@@ -116,7 +118,7 @@
   <section>
     <div class="label">// Part 2</div>
     <h2>Try to fool it</h2>
-    <p class="intro">This is the part worth playing with. Write <em>any</em> answer you like and score it. Faithfulness measures what fraction of your answer's content words are actually grounded in the retrieved context — so a confident, fluent, <strong>false</strong> answer scores low and gets flagged. Make something up and watch it get caught.</p>
+    <p class="intro">Write <em>any</em> answer you like and score it. Faithfulness is the fraction of your answer's content words that appear anywhere in the four retrieved chunks; below 0.6 it is flagged. So an answer built from words the context does not contain scores low and gets flagged. An answer built from words the context <em>does</em> contain passes even when it is false: try "Mars is the hottest planet in the Solar System." (1.0, not flagged) or "Venus is not the hottest planet." (0.75). It checks lexical grounding, not truth.</p>
 
     <div class="docs" id="corpus">Loading corpus…</div>
     <div class="fool">
@@ -125,7 +127,7 @@
         <input type="text" id="q" value="Which planet is the hottest in the Solar System?">
       </div>
       <div>
-        <label class="f" for="a">Your answer <span class="hint">— try replacing it with something false</span></label>
+        <label class="f" for="a">Your answer <span class="hint">(try invented words, then try a false claim made of context words)</span></label>
         <textarea id="a" rows="3">Venus is the hottest planet because its thick carbon dioxide atmosphere traps heat.</textarea>
       </div>
       <div>
@@ -137,7 +139,7 @@
   </section>
 
   <footer>
-    <p>Running <a href="https://github.com/egnaro9/rag-eval-lab">rag-eval-lab</a> via <a href="https://pyodide.org">Pyodide</a>. The wheel loaded above is built from <code>main</code> by CI — it's the actual package, not a port. The library is stdlib-only, which is exactly why it runs here unmodified.</p>
+    <p>Running <a href="https://github.com/egnaro9/rag-eval-lab">rag-eval-lab</a> via <a href="https://pyodide.org">Pyodide</a>. The wheel loaded above is built from <code>main</code> after CI passes. It is the actual package, not a port. The library is stdlib-only, which is exactly why it runs here unmodified.</p>
     <p>Built by <a href="https://egnaro9.github.io">Erik Hill</a> · See also the <a href="https://egnaro9.github.io/eval-dashboard/">eval dashboard</a>.</p>
   </footer>
 

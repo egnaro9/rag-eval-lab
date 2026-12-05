@@ -11,8 +11,13 @@ import re
 from dataclasses import dataclass, field
 from typing import Dict, List, Optional
 
+from gradecore.grounding import content_tokens
+
 from .embedder import TfidfEmbedder, tokenize
 from .store import InMemoryVectorStore, Record
+
+# What the extractive answerer says when retrieval found nothing it can stand on.
+ABSTAIN_TEXT = "I don't have information to answer that."
 
 
 @dataclass
@@ -63,11 +68,19 @@ class RagPipeline:
         return self
 
     def retrieve(self, query: str, k: int = 4) -> List[Record]:
+        if not len(self.store):
+            return []
         qvec = self.embedder.transform(query)
         return [rec for rec, _score in self.store.search(qvec, k=k)]
 
     def answer(self, query: str, k: int = 4) -> Answer:
-        records = self.retrieve(query, k=k)
+        # Cosine similarity ranks every chunk, so a top-k exists even for a query that shares
+        # nothing with the corpus but "the". A hit only counts as evidence when it shares at
+        # least one CONTENT word (gradecore's stoplist) with the query. With no such hit the
+        # answerer abstains instead of citing an unrelated chunk.
+        wanted = set(content_tokens(query))
+        records = [r for r in self.retrieve(query, k=k)
+                   if wanted & set(content_tokens(r.text))]
         contexts = [r.text for r in records]
         retrieved_ids = [r.id for r in records]
         backend = os.environ.get("RAG_LLM", "extractive")
@@ -79,7 +92,7 @@ class RagPipeline:
             text = records[0].text
             citations = [records[0].id]
         else:
-            text = "I don't have information to answer that."
+            text = ABSTAIN_TEXT
             citations = []
         return Answer(
             query=query,

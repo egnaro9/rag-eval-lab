@@ -45,7 +45,7 @@ def test_only_judged_queries_are_scored(beir):
     """q3 has no relevance judgement. Including it would average in a zero.
 
     BEIR ships 1,109 SciFact queries and judges 300 of them. Scoring all 1,109
-    silently reports a retriever as roughly a third as good as it is — a wrong
+    silently reports a retriever as roughly a third as good as it is, a wrong
     number that looks exactly like a right one.
     """
     d = load_beir(beir)

@@ -6,6 +6,11 @@ on:
   pull_request:
   workflow_dispatch:
 
+# Read-only by default. No job here writes to the repository; the record job's
+# only secret is DATABASE_URL, passed to one step.
+permissions:
+  contents: read
+
 jobs:
   test:
     runs-on: ubuntu-latest
@@ -14,8 +19,8 @@ jobs:
       matrix:
         python-version: ["3.11", "3.12"]
     steps:
-      - uses: actions/checkout@v7
-      - uses: actions/setup-python@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
         with:
           python-version: ${{ matrix.python-version }}
       - name: Install (stdlib-only core + pytest)
@@ -28,7 +33,11 @@ jobs:
           # guard until 2026-08-17: no dataset in CI, no job running the
           # benchmark. tests/test_scifact_benchmark.py hard-fails under CI if
           # this directory is missing, so this step cannot be dropped silently.
-          curl -sL -o scifact.zip "https://public.ukp.informatik.tu-darmstadt.de/thakur/BEIR/datasets/scifact.zip"
+          # -f: an HTTP error page is a failure, not a file. The checksum pins the
+          # exact archive every README number was computed from, so a changed
+          # upstream dataset fails here instead of moving the numbers.
+          curl -fsSL -o scifact.zip "https://public.ukp.informatik.tu-darmstadt.de/thakur/BEIR/datasets/scifact.zip"
+          echo "536e14446a0ba56ed1398ab1055f39fe852686ecad24a6306c80c490fa8e0165  scifact.zip" | sha256sum -c -
           unzip -o -q scifact.zip
           rm scifact.zip
       - name: Run tests
@@ -56,13 +65,13 @@ jobs:
 
   # A Dockerfile nobody builds is a promise, not an artifact. This repo shipped
   # one for months with nothing checking it, which is the exact shape of problem
-  # the rest of the repo exists to argue against — so it gets built, and the
+  # the rest of the repo exists to argue against, so it gets built, and the
   # image gets run, on every push.
   docker:
     name: the image actually builds and runs
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - name: Build
         run: docker build -t rag-eval-lab:ci .
       - name: Run the eval inside the image
@@ -92,8 +101,8 @@ jobs:
     runs-on: ubuntu-latest
     continue-on-error: true
     steps:
-      - uses: actions/checkout@v7
-      - uses: actions/setup-python@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
         with:
           python-version: "3.12"
       # eval-history's hosted API is gone: Render dropped its free tier on
@@ -103,7 +112,9 @@ jobs:
       # reads takes the process out of the path entirely.
       - run: |
           pip install -e .
-          pip install 'evalhistory @ git+https://github.com/egnaro9/eval-history' \
+          # Pinned to a commit: this code runs next to the DATABASE_URL secret, so it
+          # must not be whatever eval-history's default branch happens to be today.
+          pip install 'evalhistory @ git+https://github.com/egnaro9/eval-history@86dfeea8a5a2f91e6650f9c7de45ea3e871d0b0f' \
                       'psycopg[binary]>=3.1'
       - name: Run the eval
         run: python -m ragevallab.cli eval --out eval_run.json
@@ -118,19 +129,10 @@ jobs:
             --file eval_run.json \
             --git-sha "${GITHUB_SHA:0:7}" \
             --label "$(git log -1 --pretty=%s)"
-      # Printed the newest date and asserted nothing, and ended in `|| echo`, so the step
-      # returned echo's exit status: an unreachable archive produced a reassuring sentence.
-      # Freshness is the only assertion that can notice this pipeline being green and dead
-      # at the same time, which it was for 41 days.
-      - name: The published archive must be fresh
-        # !cancelled(), not always(), and not nothing. On its first run this step was
-        # SKIPPED, because the recording step above it had just failed and GitHub stops a
-        # job's remaining steps by default. So the one assertion added to catch a dead
-        # pipeline did not run in exactly the case it exists for, and reported `skipped`,
-        # which reads as consent. A missing DATABASE_URL is the reason the archive is
-        # stale, so these two must both speak, not one instead of the other.
-        if: ${{ !cancelled() }}
-        run: python scripts/check_archive_freshness.py --suite rag-eval-lab
+      # The archive freshness check used to be the last step of this job. The job is
+      # continue-on-error, so the check could annotate a run but never turn anything
+      # red. It now lives in .github/workflows/freshness.yml, a workflow of its own
+      # that goes red when the archive is stale without blocking this library's CI.
 
   # The prompt-regress PR eval gate was removed on 2026-10-10. It had been unable to run
   # since 2026-09-22 and nothing could have surfaced that: it was `if: pull_request` on a
@@ -145,7 +147,7 @@ jobs:
   # deployment or a read-only compare path in prompt-regress. Recoverable from git history;
   # the full diagnosis is in the commit that removed it.
 
-  # The pgvector backend was shipped with `# pragma: no cover` — a real path the
+  # The pgvector backend was shipped with `# pragma: no cover`, a real path the
   # suite never ran. This job runs it against a real pgvector-enabled Postgres,
   # so "it works with pgvector" is demonstrated, not asserted. The default `test`
   # job still skips it (no DATABASE_URL), so a normal run needs no database.
@@ -166,8 +168,8 @@ jobs:
           --health-timeout 3s
           --health-retries 10
     steps:
-      - uses: actions/checkout@v7
-      - uses: actions/setup-python@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
         with:
           python-version: "3.12"
       - run: pip install -e ".[dev,pgvector]"

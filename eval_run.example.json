@@ -91,7 +91,7 @@
         "faithfulness": 1.0
       },
       "flagged": false,
-      "note": ""
+      "note": "KNOWN WRONG: the top chunk is Saturn's (\"second largest\"), not the gold Jupiter chunk. Faithful to its context, so not flagged; grounding is not truth."
     },
     {
       "q": "Which planet is closest to the Sun?",
@@ -133,7 +133,7 @@
         "faithfulness": 0.5
       },
       "flagged": true,
-      "note": "PLANTED hallucination \u2014 answer is not supported by the retrieved context."
+      "note": "PLANTED hallucination: half its content words are not in the retrieved context."
     }
   ]
 }

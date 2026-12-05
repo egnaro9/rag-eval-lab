@@ -10,7 +10,9 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import sys
+import tempfile
 from typing import List
 
 from .data import EVAL_SET, PLANTED, SAMPLE_DOCS
@@ -40,7 +42,7 @@ def _build_planted_case(pipe: RagPipeline, k: int, threshold: float) -> CaseResu
 
 def compute_eval_run(k: int = 4) -> EvalRun:
     """Run the offline eval set plus the planted hallucination and return the
-    scored run — no file I/O, so the API service can reuse it verbatim."""
+    scored run, no file I/O, so the API service can reuse it verbatim."""
     pipe = RagPipeline().ingest(SAMPLE_DOCS)
     run = evaluate(EVAL_SET, lambda q: pipe.answer(q, k=k), k=k)
     # Append the planted hallucination and refresh the aggregate metrics.
@@ -58,10 +60,48 @@ def compute_eval_run(k: int = 4) -> EvalRun:
     return run
 
 
+class OutputError(Exception):
+    """--out cannot be written. Raised before any work is done where possible."""
+
+
+def _check_out(out: str) -> None:
+    """Fail before a long run, not after it, when --out cannot be written."""
+    if os.path.isdir(out) and not os.path.islink(out):
+        raise OutputError(f"--out {out} is a directory; give a file path")
+    parent = os.path.dirname(os.path.abspath(out))
+    if not os.path.isdir(parent):
+        raise OutputError(f"--out {out}: directory {parent} does not exist")
+    if not os.access(parent, os.W_OK):
+        raise OutputError(f"--out {out}: directory {parent} is not writable")
+
+
+def write_json_atomic(out: str, obj) -> None:
+    """Write to a temp file beside ``out``, then rename over it.
+
+    A crash midway leaves the previous file intact instead of a truncated one, and
+    the rename replaces a symlink at ``out`` rather than writing through it to
+    whatever it points at.
+    """
+    _check_out(out)
+    parent = os.path.dirname(os.path.abspath(out))
+    fd, tmp = tempfile.mkstemp(prefix=f".{os.path.basename(out)}.", suffix=".tmp", dir=parent)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            json.dump(obj, fh, indent=2)
+            fh.write("\n")
+        os.replace(tmp, out)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
 def run_eval(k: int = 4, out: str = "eval_run.json") -> EvalRun:
+    _check_out(out)
     run = compute_eval_run(k)
-    with open(out, "w", encoding="utf-8") as fh:
-        json.dump(run.to_dict(), fh, indent=2)
+    write_json_atomic(out, run.to_dict())
     return run
 
 
@@ -76,18 +116,27 @@ def _print_summary(run: EvalRun) -> None:
             print(f"  ! {c.q}")
             print(f"    answer: {c.answer}")
             print(f"    faithfulness={c.scores['faithfulness']}  ({c.note})")
+    noted = [c for c in run.cases if c.note and not c.flagged]
+    if noted:
+        print(f"\n{len(noted)} unflagged case(s) with a note:")
+        for c in noted:
+            print(f"  ? {c.q}")
+            print(f"    answer: {c.answer}")
+            print(f"    {c.note}")
 
 
 def run_bench(data_dir: str, k: int = 10, split: str = "test",
               strategy: str = "bm25", out: str | None = None) -> dict:
     """Score retrieval strategies on a public benchmark, next to the references.
 
-    strategy="all" runs every strategy and prints the comparison table — the
+    strategy="all" runs every strategy and prints the comparison table, the
     honest way to show that BM25 matches the published baseline while fusion and
     lexical reranking don't beat it on this lexical task.
     """
     from .benchmark import STRATEGIES, load_beir, run_benchmark
 
+    if out:
+        _check_out(out)
     data = load_beir(data_dir, split=split)
     print(f"loaded {len(data.docs)} docs, {len(data.queries)} judged queries ({split})\n")
 
@@ -103,44 +152,62 @@ def run_bench(data_dir: str, k: int = 10, split: str = "test",
     print("  " + "-" * 45)
     for s in strategies:
         r = run_benchmark(data, k=k, strategy=s, progress=ticker)
-        print(" " * 24, end="\r")
+        if ticker:
+            print(" " * 24, end="\r")         # clear the progress tick, single-run mode only
         print(f"  {s:16} {r[f'ndcg@{k}']:>9} {r[f'recall@{k}']:>10} {r[f'precision@{k}']:>8}", flush=True)
         results[s] = r
 
-    print("\n  for reference, published on SciFact: BM25 ndcg@10 0.665, dense ~0.65-0.70")
+    print("\n  for reference, published on SciFact (BEIR paper): BM25 ndcg@10 0.665")
 
     if out:
-        with open(out, "w", encoding="utf-8") as fh:
-            json.dump(results if strategy == "all" else results[strategy], fh, indent=2)
+        write_json_atomic(out, results if strategy == "all" else results[strategy])
         print(f"\nwrote {out}")
     return results if strategy == "all" else results[strategy]
 
 
+def _positive_int(text: str) -> int:
+    try:
+        k = int(text)
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"{text!r} is not an integer") from None
+    if k < 1:
+        raise argparse.ArgumentTypeError(f"must be >= 1, got {k}")
+    return k
+
+
 def main(argv: List[str] | None = None) -> int:
+    from .benchmark import STRATEGIES, DatasetError
+
     parser = argparse.ArgumentParser(prog="ragevallab", description="RAG eval lab")
     sub = parser.add_subparsers(dest="cmd")
     ev = sub.add_parser("eval", help="run the eval suite and write a JSON report")
-    ev.add_argument("--k", type=int, default=4)
+    ev.add_argument("--k", type=_positive_int, default=4, help="chunks retrieved per question (>= 1)")
     ev.add_argument("--out", default="eval_run.json")
 
     bm = sub.add_parser("benchmark", help="score the retriever on a BEIR-format dataset")
     bm.add_argument("--data", required=True, help="dataset dir (corpus.jsonl, queries.jsonl, qrels/)")
-    bm.add_argument("--k", type=int, default=10, help="nDCG@k (10 is what BEIR reports)")
+    bm.add_argument("--k", type=_positive_int, default=10, help="nDCG@k (10 is what BEIR reports)")
     bm.add_argument("--split", default="test")
-    bm.add_argument("--strategy", default="bm25",
-                    help="pipeline | tfidf | bm25 | hybrid | hybrid+rerank | all")
+    bm.add_argument("--strategy", default="bm25", choices=[*STRATEGIES, "all"])
     bm.add_argument("--out", default=None, help="write metrics as JSON")
 
     args = parser.parse_args(argv)
 
-    if args.cmd == "eval":
-        run = run_eval(k=args.k, out=args.out)
-        _print_summary(run)
-        print(f"\nwrote {args.out}")
-        return 0
-    if args.cmd == "benchmark":
-        run_bench(args.data, k=args.k, split=args.split, strategy=args.strategy, out=args.out)
-        return 0
+    try:
+        if args.cmd == "eval":
+            run = run_eval(k=args.k, out=args.out)
+            _print_summary(run)
+            print(f"\nwrote {args.out}")
+            return 0
+        if args.cmd == "benchmark":
+            run_bench(args.data, k=args.k, split=args.split, strategy=args.strategy, out=args.out)
+            return 0
+    except (OutputError, DatasetError, FileNotFoundError) as e:
+        print(f"ragevallab: error: {e}", file=sys.stderr)
+        return 2
+    except OSError as e:
+        print(f"ragevallab: error: {e.strerror or e}: {e.filename or ''}".rstrip(": "), file=sys.stderr)
+        return 2
     parser.print_help()
     return 1
 

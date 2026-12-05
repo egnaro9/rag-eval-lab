@@ -1,5 +1,5 @@
 // Boots Pyodide, pip-installs the real ragevallab wheel, and drives it.
-// Nothing here reimplements the library — every number on the page comes back
+// Nothing here reimplements the library: every number on the page comes back
 // from the actual Python running in WebAssembly.
 
 const $ = (id) => document.getElementById(id);
@@ -30,13 +30,27 @@ async function boot() {
     // the wheel declares `gradecore @ git+https://...`, and micropip tries to
     // parse that as a wheel filename and dies. Installing the dependency
     // ourselves means it never has to resolve the git URL.
+    // Both URLs are written by pages.yml, which knows the built filenames.
+    // gradecore goes first and ragevallab installs with deps off, so micropip does
+    // not resolve gradecore again from the network. That makes this page
+    // responsible for the version, so it checks it: the installed gradecore must be
+    // exactly the one ragevallab's own metadata pins (PINNED_GRADECORE), or the
+    // page refuses to grade anything.
+    const PINNED_GRADECORE = window.PINNED_GRADECORE || "0.10.3";
     py.globals.set("_RAGEVAL_WHEEL", window.WHEEL_URL || "./ragevallab-0.1.0-py3-none-any.whl");
-    py.globals.set("_GRADECORE_WHEEL", window.GRADECORE_WHEEL_URL || "./gradecore-0.1.0-py3-none-any.whl");
+    py.globals.set("_GRADECORE_WHEEL", window.GRADECORE_WHEEL_URL || `./gradecore-${PINNED_GRADECORE}-py3-none-any.whl`);
+    py.globals.set("_PINNED_GRADECORE", PINNED_GRADECORE);
     await py.runPythonAsync(`
 import micropip
 await micropip.install(_GRADECORE_WHEEL)
 await micropip.install(_RAGEVAL_WHEEL, deps=False)
+from importlib.metadata import requires, version
+_gc = version("gradecore")
+_pins = [r.replace(" ", "") for r in (requires("ragevallab") or []) if r.startswith("gradecore")]
+if _pins != ["gradecore==" + _gc] or _gc != _PINNED_GRADECORE:
+    raise RuntimeError(f"gradecore {_gc} installed, but ragevallab pins {_pins} and the page expects {_PINNED_GRADECORE}")
 `);
+    const gcVersion = await py.runPythonAsync("_gc");
 
     setStatus("Indexing the corpus…");
     await py.runPythonAsync(`
@@ -50,7 +64,7 @@ from gradecore.grounding import content_tokens
 from ragevallab.cli import run_eval
 import ragevallab
 
-# One pipeline, reused by both panels — same object the CLI builds.
+# One pipeline, reused by both panels; the same object the CLI builds.
 PIPE = RagPipeline().ingest(SAMPLE_DOCS)
 
 def corpus_json():
@@ -80,7 +94,7 @@ def score_json(question, answer):
 `);
 
     const version = await py.runPythonAsync("ragevallab.__version__");
-    setStatus(`Ready — ragevallab ${version} installed and running in this tab`, "ready");
+    setStatus(`Ready: ragevallab ${version} with gradecore ${gcVersion}, running in this tab`, "ready");
     $("runEval").disabled = false;
     $("score").disabled = false;
     $("fool").disabled = false;
@@ -93,15 +107,15 @@ def score_json(question, answer):
 
 function renderCorpus(docs) {
   $("corpus").innerHTML =
-    "<div style='color:var(--fg-dim);margin-bottom:8px'>The indexed corpus — your answer is scored against whatever this retrieves:</div>" +
+    "<div style='color:var(--fg-dim);margin-bottom:8px'>The indexed corpus. Your answer is scored against whatever this retrieves:</div>" +
     Object.entries(docs)
-      .map(([id, text]) => `<div><b>${esc(id)}#0</b> — ${esc(text)}</div>`)
+      .map(([id, text]) => `<div><b>${esc(id)}#0</b>: ${esc(text)}</div>`)
       .join("");
 }
 
 // Hand the run we just produced to the companion dashboard. Both demos are
 // served from egnaro9.github.io, so they share an origin and can pass the JSON
-// through localStorage — the eval never round-trips through a server.
+// through localStorage, so the eval never round-trips through a server.
 const HANDOFF_KEY = "ragevallab:eval_run";
 const DASHBOARD_URL = "https://egnaro9.github.io/eval-dashboard/?from=rag-eval-lab";
 
@@ -109,14 +123,14 @@ function offerHandoff(run) {
   try {
     localStorage.setItem(HANDOFF_KEY, JSON.stringify(run));
   } catch {
-    return; // storage unavailable (private mode) — just don't offer it
+    return; // storage unavailable (private mode): just don't offer it
   }
   $("handoff").innerHTML =
     `<a class="handoff-btn" href="${DASHBOARD_URL}" target="_blank" rel="noopener">` +
-    `Open this run in the dashboard →</a>` +
+    `Open this run in the dashboard</a>` +
     `<div class="handoff-note">Sends the run you just generated to ` +
     `<a href="https://github.com/egnaro9/eval-dashboard" target="_blank" rel="noopener">eval-dashboard</a>` +
-    ` — the other half of the pipeline. Same origin, so it's handed over directly.</div>`;
+    `, the other half of the pipeline. Same origin, so it's handed over directly.</div>`;
 }
 
 async function runEval() {
@@ -149,16 +163,16 @@ async function runEval() {
       .join("");
 
     $("evalTable").innerHTML =
-      `<table><thead><tr><th>Question</th><th>Answer</th><th>Retrieved</th><th>Faithful</th><th>Status</th></tr></thead><tbody>` +
+      `<div class="table-wrap"><table><thead><tr><th>Question</th><th>Answer</th><th>Retrieved</th><th>Faithful</th><th>Status</th></tr></thead><tbody>` +
       run.cases.map((c) => `
         <tr class="${c.flagged ? "flagged" : ""}">
           <td>${esc(c.q)}</td>
           <td style="color:var(--fg-dim)">${esc(c.answer)}${c.note ? `<div style="color:var(--red);font-size:12px;margin-top:4px">${esc(c.note)}</div>` : ""}</td>
-          <td class="mono" style="color:var(--amber-ink)">${c.retrieved.join(", ")}</td>
+          <td class="mono" style="color:var(--amber-ink)">${esc(c.retrieved.join(", "))}</td>
           <td class="mono ${tone(c.scores.faithfulness)}">${pct(c.scores.faithfulness, 0)}</td>
           <td>${c.flagged ? '<span class="bad">🚩 flagged</span>' : '<span class="good">✓ ok</span>'}</td>
         </tr>`).join("") +
-      `</tbody></table>`;
+      `</tbody></table></div>`;
     btn.textContent = "▶ Run it again";
   } catch (err) {
     $("evalOut").textContent += "\nError: " + err;
@@ -183,7 +197,7 @@ async function score() {
         <div style="font-family:var(--mono);font-size:13px;color:var(--fg-dim)">
           faithfulness = <span class="${tone(r.faithfulness)}"><b>${r.faithfulness}</b></span>
           &nbsp;·&nbsp; threshold = ${r.threshold}
-          &nbsp;·&nbsp; retrieved: <span style="color:var(--amber-ink)">${r.retrieved.join(", ")}</span>
+          &nbsp;·&nbsp; retrieved: <span style="color:var(--amber-ink)">${esc(r.retrieved.join(", "))}</span>
         </div>
         <div style="margin-top:12px">${r.tokens
           .map((t) => `<span class="tok ${t.grounded ? "g" : "u"}">${esc(t.t)}</span>`)
@@ -191,7 +205,7 @@ async function score() {
         <div style="margin-top:10px;color:var(--fg-dim);font-size:13.5px">
           ${ungrounded.length === 0
             ? "Every content word in your answer appears in the retrieved context."
-            : `<b>${ungrounded.length} of ${r.tokens.length}</b> content words aren't supported by anything retrieved${ungrounded.length ? " — struck through above" : ""}.`}
+            : `<b>${ungrounded.length} of ${r.tokens.length}</b> content words aren't supported by anything retrieved${ungrounded.length ? ", struck through above" : ""}.`}
         </div>
       </div>`;
   } catch (err) {

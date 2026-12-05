@@ -25,7 +25,7 @@ def test_pgvector_roundtrip_and_ranking():
     store.add("a", "alpha", [1.0, 0.0, 0.0], {"doc": "1"})
     store.add("b", "beta", [0.0, 1.0, 0.0], {"doc": "2"})
 
-    # A query nearest the 'a' vector must come back ranked first — this is the
+    # A query nearest the 'a' vector must come back ranked first, this is the
     # real pgvector `<=>` distance ordering, not the in-memory store's.
     results = store.search([0.9, 0.1, 0.0], k=2)
     assert [r.id for r, _score in results][0] == "a"

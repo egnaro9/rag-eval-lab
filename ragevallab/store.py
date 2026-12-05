@@ -3,10 +3,10 @@
 `InMemoryVectorStore` is the default, pure-Python backend used by the tests:
 sparse cosine similarity over ``dict[str, float]`` vectors.
 
-`PgVectorStore` is the "real" path — it persists dense vectors in Postgres
-using the pgvector extension. It is imported lazily and is never exercised
-by CI (see docker-compose.yml to run it locally). Its presence is the point:
-it shows the same pipeline swapping an in-memory index for a real vector DB.
+`PgVectorStore` is the "real" path, it persists dense vectors in Postgres
+using the pgvector extension. It is imported lazily, exercised by the
+``pgvector`` CI job against a real database, and runnable locally with
+docker-compose.yml. It shows the same interface backed by a real vector DB.
 """
 from __future__ import annotations
 
@@ -73,7 +73,7 @@ class InMemoryVectorStore:
 
 
 # Bump when the chunks-table shape changes. Recorded in schema_meta so an old
-# database is detectable rather than silently mismatching a new code path — the
+# database is detectable rather than silently mismatching a new code path, the
 # zero-framework version of a migration version, exercised by the pgvector CI job.
 SCHEMA_VERSION = 1
 
@@ -119,7 +119,7 @@ class PgVectorStore:
         """pgvector's text input form, e.g. ``[0.9,0.1,0.0]``.
 
         A bound Python list would arrive as a ``double precision[]``, and there
-        is no ``vector <=> double precision[]`` operator — so the literal is sent
+        is no ``vector <=> double precision[]`` operator, so the literal is sent
         as text and cast with ``::vector`` at the call site. No extra dependency
         (the `pgvector` adapter package) is needed for this.
         """

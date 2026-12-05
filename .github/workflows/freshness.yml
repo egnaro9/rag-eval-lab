@@ -1,0 +1,29 @@
+name: archive freshness
+
+# Fails when the newest rag-eval-lab run in the published eval-history archive is
+# older than the limit, or when the archive cannot be read. It used to be the last
+# step of ci.yml's record job, which was allowed to fail without failing CI, so it
+# could never turn anything red. A workflow of its own can go red, and a red run here does not block a
+# library change or a deploy, which only look at ci.yml.
+on:
+  workflow_run:
+    workflows: [ci]
+    types: [completed]
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  fresh:
+    name: the published archive must be fresh
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
+        with:
+          python-version: "3.12"
+      - name: Check the newest published run
+        run: python scripts/check_archive_freshness.py --suite rag-eval-lab --max-age-days 3

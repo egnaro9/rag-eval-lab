@@ -45,7 +45,7 @@ def test_retrieval_top1_on_unambiguous_queries():
 
 def test_retrieval_recalls_gold_in_topk():
     # "largest planet" is lexically ambiguous vs. Saturn's "second largest
-    # planet" — a fair limitation of a TF-IDF baseline — but the gold chunk is
+    # planet", a fair limitation of a TF-IDF baseline, but the gold chunk is
     # still recalled within the top-k, which is what the recall metric checks.
     pipe = RagPipeline().ingest(SAMPLE_DOCS)
     top_ids = [r.id for r in pipe.retrieve("What is the largest planet?", k=3)]
@@ -61,7 +61,7 @@ def test_answer_is_extractive_and_cited():
 
 
 def test_answer_when_nothing_ingested():
-    pipe = RagPipeline().ingest(SAMPLE_DOCS)
-    ans = pipe.answer("something", k=0)
+    pipe = RagPipeline()                       # really empty: no ingest, an unfitted embedder
+    ans = pipe.answer("Which planet is the hottest?", k=4)
     assert ans.text == "I don't have information to answer that."
     assert ans.citations == []
