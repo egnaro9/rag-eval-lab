@@ -1,15 +1,21 @@
 name: pages
 
-# Builds the real wheel and publishes the browser demo to
-# https://egnaro9.github.io/rag-eval-lab/ — the page pip-installs that wheel
-# into Pyodide, so the demo always runs the code currently on main.
+# Publishes the browser demo to https://egnaro9.github.io/rag-eval-lab/.
+#
+# Nothing is built here. ci.yml's `demo` job builds the wheel with hash-pinned tools, runs the
+# test suite against the installed wheel, assembles the site (scripts/build_site.sh), boots it
+# in headless Chromium (scripts/demo_smoke.py) and uploads it as the `demo-site` artifact. This
+# workflow runs only after ci.yml succeeded on a push to main, downloads that artifact from
+# that exact run, re-checks it, and publishes it unchanged.
 on:
-  push:
+  workflow_run:
+    workflows: [ci]
+    types: [completed]
     branches: [main]
-  workflow_dispatch:
 
 permissions:
   contents: read
+  actions: read
   pages: write
   id-token: write
 
@@ -19,54 +25,58 @@ concurrency:
 
 jobs:
   build:
+    if: >-
+      github.event.workflow_run.conclusion == 'success' &&
+      github.event.workflow_run.event == 'push' &&
+      github.event.workflow_run.head_branch == 'main'
     runs-on: ubuntu-latest
+    outputs:
+      current: ${{ steps.current.outputs.current }}
     steps:
-      - uses: actions/checkout@v7
-      - uses: actions/setup-python@v7
-        with:
-          python-version: "3.12"
-
-      # gradecore is a real dependency, and micropip cannot resolve the
-      # `gradecore @ git+https://...` requirement the wheel declares — it tries
-      # to parse "gradecore" as a wheel filename and fails, which took the whole
-      # demo down. Build both wheels here and let the page install gradecore
-      # first, so the requirement is already satisfied.
-      - name: Check out gradecore
-        uses: actions/checkout@v7
-        with:
-          repository: egnaro9/gradecore
-          path: .gradecore
-
-      - name: Build both wheels
+      # A slow CI run for an older commit must not publish over a newer one.
+      - id: current
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TESTED: ${{ github.event.workflow_run.head_sha }}
         run: |
-          python -m pip install --upgrade pip build
-          python -m build --wheel
-          python -m build --wheel --outdir dist .gradecore
+          set -euo pipefail
+          MAIN=$(gh api "repos/${GITHUB_REPOSITORY}/commits/main" --jq .sha)
+          if [ "$MAIN" = "$TESTED" ]; then
+            echo "current=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "::notice::main is now $MAIN; not publishing the older $TESTED"
+            echo "current=false" >> "$GITHUB_OUTPUT"
+          fi
 
-      - name: Assemble the demo site
+      - if: steps.current.outputs.current == 'true'
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: demo-site
+          path: site
+          run-id: ${{ github.event.workflow_run.id }}
+          github-token: ${{ github.token }}
+
+      # The artifact is the tested site; check it is complete and carries the pinned gradecore.
+      - if: steps.current.outputs.current == 'true'
         run: |
-          mkdir -p site
-          cp demo/index.html demo/app.js site/
-          cp dist/*.whl site/
-          WHEEL=$(cd dist && ls ragevallab-*.whl | head -1)
-          GRADECORE=$(cd dist && ls gradecore-*.whl | head -1)
-          test -n "$WHEEL" -a -n "$GRADECORE"   # fail loudly rather than ship a dead page
-          {
-            echo "window.WHEEL_URL = './${WHEEL}';"
-            echo "window.GRADECORE_WHEEL_URL = './${GRADECORE}';"
-          } > site/wheel.js
-          echo "Demo will install: ${GRADECORE} then ${WHEEL}"
+          set -euo pipefail
+          test -f site/index.html -a -f site/app.js -a -f site/wheel.js
+          ls site/ragevallab-*.whl
+          echo "9ab5634e74dda8213a0c2ba49afc9821f180c145eddcfc581f7345769233ff7c  site/gradecore-0.10.3-py3-none-any.whl" | sha256sum -c -
+          grep -q "window.PINNED_GRADECORE = '0.10.3';" site/wheel.js
 
-      - uses: actions/upload-pages-artifact@v5
+      - if: steps.current.outputs.current == 'true'
+        uses: actions/upload-pages-artifact@fc324d3547104276b827a68afc52ff2a11cc49c9 # v5
         with:
           path: site
 
   deploy:
     needs: build
+    if: needs.build.outputs.current == 'true'
     runs-on: ubuntu-latest
     environment:
       name: github-pages
       url: ${{ steps.deployment.outputs.page_url }}
     steps:
       - id: deployment
-        uses: actions/deploy-pages@v5
+        uses: actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346 # v5

@@ -142,11 +142,11 @@ jobs:
       # apart. persist-credentials: false because nothing here pushes, and this job
       # fetches and runs wrangler from npm, so the token has no business sitting in
       # .git/config while it does.
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           ref: ${{ github.sha }}
           persist-credentials: false
-      - uses: actions/setup-python@v7
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
         with:
           python-version: "3.12"
       # uv is left at setup-uv's default, the latest release, on purpose. workers-py
@@ -156,14 +156,14 @@ jobs:
       # workers-py release into a deploy failure. No cache: build.sh deletes and
       # regenerates worker/uv.lock every time, so there is no committed lockfile to
       # key one on, and a deploy should resolve from the index, not from a cache.
-      - uses: astral-sh/setup-uv@v7
+      - uses: astral-sh/setup-uv@37802adc94f370d6bfd71619e3f0bf239e1f3b78 # v7
         with:
           enable-cache: false
       # pywrangler drives wrangler through `npx --yes wrangler`, unpinned, so npm
       # fetches the current wrangler at deploy time; its banner at the top of the
       # Deploy step's log names the version. 22 is the Node this was validated
       # against locally (wrangler 4.151.2 ran under it).
-      - uses: actions/setup-node@v7
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
         with:
           node-version: "22"
 
@@ -271,7 +271,7 @@ jobs:
       # name because re-running the job uploads again, and an artifact name can be
       # used only once per workflow run.
       - name: Upload the dependency record
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: worker-deps-${{ steps.deps.outputs.short_sha }}-attempt${{ github.run_attempt }}
           path: |

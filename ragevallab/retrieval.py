@@ -1,24 +1,26 @@
-"""Retrieval strategies — the part that decides *which* chunks come back.
+"""Retrieval strategies: the part that decides *which* chunks come back.
 
-The pipeline's default is TF-IDF cosine, which finds the right document about
-three-quarters of the time on SciFact but misranks it (recall@10 0.73, nDCG@10
-0.58). The gap is ranking, and ranking is exactly what these add:
+The pipeline's default is chunk-level TF-IDF cosine, which finds the right
+document about three-quarters of the time on SciFact but misranks it (the
+`pipeline` benchmark strategy: recall@10 0.728, nDCG@10 0.581). The gap is
+ranking, and ranking is exactly what these add:
 
-- **BM25** — the standard lexical baseline, with the term-frequency saturation
+- **BM25**, the standard lexical baseline, with the term-frequency saturation
   and document-length normalisation that plain TF-IDF cosine lacks. This is the
   thing that beat the cosine retriever on the benchmark, and it's the published
   reference number, reimplemented here rather than cited.
-- **Hybrid (reciprocal rank fusion)** — BM25 and TF-IDF disagree on different
+- **Hybrid (reciprocal rank fusion)**, BM25 and TF-IDF disagree on different
   queries; RRF combines their *rankings* (not their incomparable scores) so a
   document both rate highly rises, with no tuning knob to overfit.
-- **A lexical reranker** — a cheap second pass over the top candidates that
+- **A lexical reranker**, a cheap second pass over the top candidates that
   rescores on how completely and how tightly the query's terms appear, catching
   the case where the right passage has all the query words but scattered.
 
 Everything here is stdlib-only and deterministic, like the rest of the lab: the
 same input yields the same ranking, so a benchmark number is reproducible and CI
-never flakes. A neural cross-encoder reranker would drop in behind the same
-`Reranker` interface; it's left out on purpose so the default needs no model.
+never flakes. A neural cross-encoder reranker could replace `LexicalReranker`
+behind the same `rerank(query, candidates, k)` method; it's left out on purpose
+so the default needs no model.
 """
 from __future__ import annotations
 
@@ -37,7 +39,9 @@ class BM25Index:
 
     k1 controls term-frequency saturation (how fast repeated terms stop helping);
     b controls length normalisation (how much a long document is penalised).
-    The 1.5 / 0.75 defaults are the standard ones the reference scores use.
+    1.5 / 0.75 are common textbook defaults. The published SciFact baseline came from
+    Elasticsearch, whose Lucene BM25 defaults to k1=1.2 with its own English analyzer, so
+    the configurations are close, not identical.
     """
 
     k1: float = 1.5
@@ -62,8 +66,9 @@ class BM25Index:
             for term in set(toks):
                 df[term] += 1
                 self._postings[term].append(i)
-        # BM25's idf; the +0.5/+0.5 form, floored at 0 so a term in almost every
-        # document can't push a score negative.
+        # BM25's idf in the +1 form (Lucene's): ln(1 + (N - n + 0.5) / (n + 0.5)) is
+        # always positive, so a term in almost every document cannot push a score
+        # negative. The max() is a no-op kept as a guard if the form ever changes.
         self._idf = {t: max(0.0, math.log((n - c + 0.5) / (c + 0.5) + 1.0)) for t, c in df.items()}
         return self
 
@@ -121,7 +126,7 @@ class LexicalReranker:
     *completeness* (how many distinct query terms the passage covers) and their
     *adjacency* (shared query bigrams), which is what separates a passage that is
     actually about the query from one that merely mentions its words in passing.
-    A blend, not a replacement — the retriever's own ranking is kept as a prior so
+    A blend, not a replacement: the retriever's own ranking is kept as a prior so
     a strong lexical match can't be dislodged by a keyword-stuffed passage.
     """
 

@@ -1,6 +1,6 @@
 """nDCG, checked against numbers worked out by hand.
 
-The point of nDCG here is that it's what published benchmarks report — so it has
+The point of nDCG here is that it's what published benchmarks report, so it has
 to mean the same thing they mean. A metric named `ndcg@10` that computes
 something subtly different is worse than not having one, because the comparison
 it invites is then false.
@@ -32,7 +32,7 @@ def test_idcg_uses_available_gold_not_k():
     """One gold document ranked first is a perfect result, not 1/k of one.
 
     If IDCG assumed k relevant docs existed, a query with a single answer could
-    never score 1.0 — every SciFact query would be punished for the nine slots
+    never score 1.0, every SciFact query would be punished for the nine slots
     it had nothing to put in.
     """
     assert ndcg_at_k(["a"] + [f"x{i}" for i in range(9)], ["a"], 10) == 1.0

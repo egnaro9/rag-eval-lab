@@ -1,0 +1,4 @@
+# The sdist ships the package, not the test suite: the tests read the workflows, the demo
+# and other repository files that an sdist does not carry, so they could not run from it.
+prune tests
+global-exclude __pycache__ *.py[co]

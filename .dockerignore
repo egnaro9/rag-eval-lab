@@ -1,0 +1,21 @@
+# Keep local state and anything secret out of the image (COPY . /app copies the
+# whole build context otherwise).
+.env
+.env.*
+.venv
+venv
+env
+.git
+scifact
+scifact.zip
+dist
+build
+*.egg-info
+__pycache__
+.pytest_cache
+worker/.venv*
+worker/python_modules
+worker/dist
+worker/.wrangler
+site
+eval_run.json

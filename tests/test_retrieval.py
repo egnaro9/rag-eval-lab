@@ -1,11 +1,13 @@
 """Retrieval strategies, checked on cases small enough to reason about by hand.
 
 The SciFact number (BM25 nDCG@10 0.664, matching the published baseline) is only
-trustworthy if BM25 itself is right — so these pin the behaviour that makes it
+trustworthy if BM25 itself is right, so these pin the behaviour that makes it
 right: length normalisation, term saturation, and idf that de-weights common
 terms. If BM25 silently broke, the benchmark would still print *a* number, just
 the wrong one.
 """
+import pytest
+
 from ragevallab.retrieval import BM25Index, LexicalReranker, reciprocal_rank_fusion
 
 
@@ -21,7 +23,7 @@ def test_bm25_ranks_the_on_topic_document_first():
 
 
 def test_bm25_length_normalisation_prefers_the_focused_document():
-    """Same term, two docs — the shorter, more focused one should win.
+    """Same term, two docs, the shorter, more focused one should win.
 
     Plain TF-IDF cosine doesn't reliably do this; BM25's `b` is the whole point.
     """
@@ -37,12 +39,20 @@ def test_bm25_saturation_caps_repeated_terms():
     """A term repeated 100x should not score 100x a single occurrence."""
     idx = BM25Index().fit({"a": "spam", "b": "spam " * 100})
     scores = dict(idx.search("spam", k=2))
-    assert scores["b"] < 5 * scores["a"]  # saturated, not linear
+    # Okapi with k1=1.5, b=0.75: tf part = f(k1+1) / (f + k1(1 - b + b*dl/avgdl)).
+    # Same idf for both, so the ratio is the tf parts' ratio: about 1.36, never 100.
+    k1, b, avg = 1.5, 0.75, (1 + 100) / 2
+
+    def tf(f, dl):
+        return f * (k1 + 1) / (f + k1 * (1 - b + b * dl / avg))
+
+    assert scores["b"] / scores["a"] == pytest.approx(tf(100, 100) / tf(1, 1), rel=1e-9)
+    assert scores["b"] < (k1 + 1) / tf(1, 1) * scores["a"]  # bounded by k1 + 1: saturated
 
 
 def test_bm25_common_term_carries_little_weight():
     idx = BM25Index().fit({f"d{i}": "the common word" for i in range(10)} | {"rare": "the unicorn word"})
-    # "the" is in every doc (idf~0); "unicorn" only in one — it should decide.
+    # "the" is in every doc (idf~0); "unicorn" only in one, it should decide.
     top = idx.search("the unicorn", k=1)
     assert top[0][0] == "rare"
 
