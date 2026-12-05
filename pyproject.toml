@@ -24,8 +24,8 @@ classifiers = [
 # consumer already installed. crashkit pins gradecore==0.10.0 for VAC replay
 # determinism, installed this package two lines later, and pip silently replaced the
 # pin with whatever main happened to be. gradecore main reached 0.10.1 on 2026-08-19;
-# crashkit CI went red on 08-20 and stayed red for ten days. A library cannot know
-# what its consumers pin, so it must not express a requirement that overrides them.
+# crashkit CI went red on 08-20 and stayed red for ten days. An exact PyPI pin can still
+# conflict with a consumer's pin, but pip then refuses loudly instead of silently swapping it.
 dependencies = ["gradecore==0.10.3"]
 
 [project.optional-dependencies]

@@ -3,14 +3,17 @@
 `InMemoryVectorStore` is the default, pure-Python backend used by the tests:
 sparse cosine similarity over ``dict[str, float]`` vectors.
 
-`PgVectorStore` is the "real" path, it persists dense vectors in Postgres
-using the pgvector extension. It is imported lazily, exercised by the
-``pgvector`` CI job against a real database, and runnable locally with
-docker-compose.yml. It shows the same interface backed by a real vector DB.
+`PgVectorStore` persists DENSE vectors (lists of floats, for example from
+`OpenAIEmbedder`) in Postgres with the pgvector extension. It is a standalone
+store for your own code: `RagPipeline` always uses `InMemoryVectorStore`, and
+its TF-IDF vectors are sparse dicts, which PgVectorStore refuses. psycopg is
+imported lazily; the ``pgvector`` CI job exercises it against a real database,
+and docker-compose.yml runs one locally.
 """
 from __future__ import annotations
 
 import math
+import re
 from dataclasses import dataclass, field
 from typing import Dict, List, Sequence, Tuple, Union
 
@@ -78,15 +81,27 @@ class InMemoryVectorStore:
 SCHEMA_VERSION = 1
 
 
-class PgVectorStore:
-    """Postgres + pgvector backend. Requires ``psycopg`` and a live DB.
+_IDENT = re.compile(r"[A-Za-z_][A-Za-z0-9_]{0,62}")
 
-    Run ``docker compose up -d db`` (see docker-compose.yml) then set
-    ``DATABASE_URL=postgresql://rag:rag@localhost:5432/rag``. Exercised by the
-    ``pgvector`` CI job against a real pgvector-enabled Postgres.
+
+class PgVectorStore:
+    """Postgres + pgvector store for dense vectors. Requires ``psycopg`` and a live DB.
+
+    Not used by ``RagPipeline``. Run ``docker compose up -d db`` (see docker-compose.yml)
+    and pass the DSN yourself, for example
+    ``PgVectorStore("postgresql://rag:rag@localhost:5432/rag", dim=1536)``. The ``pgvector``
+    CI job exercises it against a real pgvector-enabled Postgres.
+
+    ``table`` is interpolated into SQL (identifiers cannot be bound parameters), so it must
+    be a plain identifier. Vectors must be ``dim`` finite floats.
     """
 
     def __init__(self, dsn: str, dim: int, table: str = "chunks") -> None:
+        if not isinstance(table, str) or not _IDENT.fullmatch(table):
+            raise ValueError("table must be a plain SQL identifier: a letter or underscore, "
+                             "then letters, digits or underscores, at most 63 characters")
+        if isinstance(dim, bool) or not isinstance(dim, int) or dim < 1:
+            raise ValueError(f"dim must be a positive int, got {dim!r}")
         import psycopg  # type: ignore
 
         self._conn = psycopg.connect(dsn, autocommit=True)
@@ -114,8 +129,7 @@ class PgVectorStore:
             row = cur.fetchone()
             return int(row[0]) if row else 0
 
-    @staticmethod
-    def _vec(values: Sequence[float]) -> str:
+    def _vec(self, values: Sequence[float]) -> str:
         """pgvector's text input form, e.g. ``[0.9,0.1,0.0]``.
 
         A bound Python list would arrive as a ``double precision[]``, and there
@@ -123,7 +137,15 @@ class PgVectorStore:
         as text and cast with ``::vector`` at the call site. No extra dependency
         (the `pgvector` adapter package) is needed for this.
         """
-        return "[" + ",".join(repr(float(v)) for v in values) + "]"
+        if isinstance(values, dict):
+            raise TypeError("PgVectorStore stores dense vectors (a list of floats); got a "
+                            "sparse dict, which is what the TF-IDF pipeline produces")
+        floats = [float(v) for v in values]
+        if len(floats) != self.dim:
+            raise ValueError(f"vector has {len(floats)} values; this store holds {self.dim}")
+        if not all(math.isfinite(v) for v in floats):
+            raise ValueError("vector has a NaN or infinite value")
+        return "[" + ",".join(repr(v) for v in floats) + "]"
 
     def add(self, id: str, text: str, vector: Sequence[float], meta: dict | None = None) -> None:
         import json

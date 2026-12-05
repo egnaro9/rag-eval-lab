@@ -16,7 +16,8 @@ import tempfile
 from typing import List
 
 from .data import EVAL_SET, PLANTED, SAMPLE_DOCS
-from .evals import CaseResult, EvalRun, evaluate, faithfulness, precision_at_k, recall_at_k
+from .evals import (CaseResult, EvalRun, _note, evaluate, faithfulness, grade_answer,
+                    precision_at_k, recall_at_k)
 from .pipeline import Answer, RagPipeline
 
 
@@ -24,6 +25,7 @@ def _build_planted_case(pipe: RagPipeline, k: int, threshold: float) -> CaseResu
     """Retrieve real context but return the hallucinated answer, then score it."""
     real = pipe.answer(PLANTED["q"], k=k)
     faith = faithfulness(PLANTED["hallucinated_answer"], real.contexts)
+    g = grade_answer(PLANTED["hallucinated_answer"], real.contexts, threshold)
     return CaseResult(
         q=PLANTED["q"],
         answer=PLANTED["hallucinated_answer"],
@@ -35,8 +37,8 @@ def _build_planted_case(pipe: RagPipeline, k: int, threshold: float) -> CaseResu
             "citation": 1.0 if real.citations else 0.0,
             "faithfulness": round(faith, 3),
         },
-        flagged=faith < threshold,
-        note=PLANTED["note"],
+        flagged=g["flagged"],
+        note=_note(PLANTED["note"], g["unscorable"]),
     )
 
 
@@ -66,7 +68,7 @@ class OutputError(Exception):
 
 def _check_out(out: str) -> None:
     """Fail before a long run, not after it, when --out cannot be written."""
-    if os.path.isdir(out) and not os.path.islink(out):
+    if os.path.isdir(out):         # follows a symlink: a link to a directory is refused too
         raise OutputError(f"--out {out} is a directory; give a file path")
     parent = os.path.dirname(os.path.abspath(out))
     if not os.path.isdir(parent):
@@ -86,6 +88,10 @@ def write_json_atomic(out: str, obj) -> None:
     parent = os.path.dirname(os.path.abspath(out))
     fd, tmp = tempfile.mkstemp(prefix=f".{os.path.basename(out)}.", suffix=".tmp", dir=parent)
     try:
+        # mkstemp creates 0600; give the result the permissions a plain open() would.
+        umask = os.umask(0)
+        os.umask(umask)
+        os.chmod(tmp, 0o666 & ~umask)
         with os.fdopen(fd, "w", encoding="utf-8") as fh:
             json.dump(obj, fh, indent=2)
             fh.write("\n")

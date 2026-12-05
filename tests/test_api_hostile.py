@@ -96,3 +96,55 @@ def test_eval_is_deterministic_and_reuses_the_result():
 def test_off_topic_query_is_an_abstention_over_http():
     body = CLIENT.post("/query", json={"query": "Who won the 1998 World Cup?", "k": 2}).json()
     assert body["citations"] == [] and body["retrieved"] == []
+
+
+# ───────────── nothing from the request is reflected, whatever its shape ─────────────
+
+@pytest.mark.parametrize("raw", [
+    b'{"query":"venus","<script>alert(1)</script>":1}',
+    b'{"query":"venus","' + b"Z" * 60000 + b'":1}',
+    b'{"query":"venus","k":"<b>x</b>"}',
+    b'{"<img src=x>":1}',
+])
+def test_422_never_echoes_a_field_name_or_value(raw):
+    r = _post_raw("/query", raw)
+    assert r.status_code == 422, r.text
+    assert "script" not in r.text and "ZZZZ" not in r.text and "<b>" not in r.text
+    assert "img" not in r.text
+    for err in r.json()["detail"]:
+        assert err["loc"] in (["body"], ["body", "query"], ["body", "k"]), err
+
+
+def test_a_chunked_body_over_the_limit_is_413():
+    def gen():
+        yield b'{"query":"'
+        for _ in range(80):
+            yield b"v" * 1024
+        yield b'"}'
+    r = CLIENT.post("/query", content=gen(), headers={"content-type": "application/json"})
+    assert r.status_code == 413, (r.status_code, r.text[:200])
+
+
+def test_a_small_chunked_body_still_works():
+    def gen():
+        yield b'{"query":"Which planet is the hottest?",'
+        yield b'"k":2}'
+    r = CLIENT.post("/query", content=gen(), headers={"content-type": "application/json"})
+    assert r.status_code == 200, r.text
+    assert r.json()["citations"] == ["venus#0"]
+
+
+@pytest.mark.parametrize("raw", [
+    b'{"query":"Who won the 1998 World Cup?","query":"Which planet is the hottest?"}',
+    b'{"query":"venus","k":' + b"9" * 5000 + b"}",
+    b"[" * 5000 + b"]" * 5000,
+])
+def test_ambiguous_or_pathological_json_is_422(raw):
+    r = _post_raw("/query", raw)
+    assert r.status_code == 422, (r.status_code, r.text[:200])
+
+
+@pytest.mark.parametrize("q", ["\u3164", "\u2800\u2800", "\u0301\u0302", "\u115f\u1160 \uffa0"])
+def test_visually_blank_queries_are_rejected(q):
+    r = CLIENT.post("/query", json={"query": q})
+    assert r.status_code == 422, r.text

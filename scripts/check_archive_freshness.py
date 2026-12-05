@@ -26,6 +26,7 @@ import math
 import os
 import sys
 import urllib.error
+import urllib.parse
 import urllib.request
 
 DEFAULT_API = "https://erikhill.dev/eval-history"
@@ -106,12 +107,16 @@ def verdict(payload, suite: str, max_age_days: float, now: dt.datetime):
 def main(argv=None) -> int:
     args = parse_args(argv)
     url = args.api.rstrip("/") + "/runs.json"
+    if urllib.parse.urlsplit(url).scheme not in ("http", "https"):
+        # urlopen also reads file:// and ftp://, and a local file is not the archive.
+        loud(f"--api must be an http(s) URL, got {args.api!r}")
+        return 2
     try:
         req = urllib.request.Request(url, headers={"Accept": "application/json"})
         with urllib.request.urlopen(req, timeout=30) as r:
             payload = json.loads(r.read().decode("utf-8"))
     except (urllib.error.URLError, json.JSONDecodeError, UnicodeDecodeError, TimeoutError,
-            OSError, ValueError) as e:
+            OSError, ValueError, RecursionError) as e:
         # Deliberately not a pass. The old step ended in `|| echo ...`, so an unreachable
         # archive printed a reassuring sentence and returned echo's exit status.
         loud(f"could not read {url}: {type(e).__name__}")

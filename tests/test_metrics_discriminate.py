@@ -31,11 +31,11 @@ def test_precision_and_recall_disagree_on_this_input():
     assert recall_at_k(retrieved, gold, 4) == 1.0
 
 
-def test_precision_divides_by_what_was_retrieved_not_by_k():
-    """`hits / len(top)` could become `hits / k`. They differ only when fewer than k documents
+def test_precision_divides_by_k_not_by_what_was_retrieved():
+    """`hits / k` could become `hits / len(top)`. They differ only when fewer than k documents
     came back, which the demo corpus (6 chunks) reaches at k > 6."""
-    assert precision_at_k(["a"], ["a"], 3) == 1.0, "one retrieved doc, and it is right: 1.0"
-    assert precision_at_k(["a", "b"], ["a"], 5) == 0.5
+    assert precision_at_k(["a"], ["a"], 3) == 1 / 3
+    assert precision_at_k(["a", "b"], ["a"], 5) == 0.2
     assert precision_at_k([], ["a"], 3) == 0.0
 
 

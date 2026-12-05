@@ -12,7 +12,7 @@ import tomllib
 import pytest
 
 from ragevallab.data import EVAL_SET, SAMPLE_DOCS
-from ragevallab.evals import FAITHFULNESS_THRESHOLD, faithfulness
+from ragevallab.evals import FAITHFULNESS_THRESHOLD, faithfulness, grade_answer
 from ragevallab.pipeline import RagPipeline
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
@@ -48,7 +48,7 @@ def test_readme_faithfulness_examples_are_what_the_check_actually_returns():
         answer = answer_cell.strip("`\" ")
         got = faithfulness(answer, ctx)
         assert f"{got:.2f}" == score_cell, f"{answer!r}: README says {score_cell}, got {got:.2f}"
-        flagged = got < FAITHFULNESS_THRESHOLD
+        flagged = grade_answer(answer, ctx)["flagged"]      # the harness's own flag
         assert flag_cell.lower().startswith("yes" if flagged else "no"), answer
         kinds.add(flagged)
     assert kinds == {True, False}, "the table must show both a catch and a miss"
@@ -101,11 +101,15 @@ def test_worker_pins_the_same_gradecore():
 
 # ───────────── the browser demo runs the pinned gradecore, after CI ─────────────
 
-def test_pages_builds_the_pinned_gradecore_not_a_moving_branch():
-    pages = (WF / "pages.yml").read_text()
-    assert "repository: egnaro9/gradecore" not in pages, "a checkout of gradecore tracks main"
-    assert f"gradecore=={_gradecore_pin()}" in pages
-    assert re.search(r"sha256sum -c|sha256sum --check", pages), "the downloaded wheel must be checksummed"
+def test_the_demo_ships_the_pinned_gradecore_not_a_moving_branch():
+    ci, pages = (WF / "ci.yml").read_text(), (WF / "pages.yml").read_text()
+    site = (ROOT / "scripts" / "build_site.sh").read_text()
+    for text in (ci, pages):
+        assert "repository: egnaro9/gradecore" not in text, "a checkout of gradecore tracks main"
+    assert f"gradecore=={_gradecore_pin()}" in ci
+    gc_sha = "9ab5634e74dda8213a0c2ba49afc9821f180c145eddcfc581f7345769233ff7c"
+    for text in (ci, pages, site):                 # fetched, assembled and published: checked
+        assert gc_sha in text
 
 
 def test_pages_publishes_only_after_ci_succeeded():
@@ -186,3 +190,11 @@ def test_demo_page_scores_are_what_the_check_returns():
         got = faithfulness(answer, ctx)
         assert abs(got - float(score)) < 1e-9, (answer, score, got)
         assert got >= FAITHFULNESS_THRESHOLD, f"{answer!r} is quoted as a miss but is flagged"
+
+
+def test_container_images_are_pinned_by_digest():
+    df = (ROOT / "Dockerfile").read_text()
+    assert re.search(r"^FROM python:3\.12-slim@sha256:[0-9a-f]{64}$", df, re.M)
+    for text in ((ROOT / "docker-compose.yml").read_text(), (WF / "ci.yml").read_text()):
+        for img in re.findall(r"image:\s*(\S+)", text):
+            assert re.search(r"@sha256:[0-9a-f]{64}$", img), img

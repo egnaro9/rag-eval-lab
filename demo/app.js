@@ -25,12 +25,8 @@ async function boot() {
 
     setStatus("Installing the ragevallab wheel…");
     await py.loadPackage("micropip");
-    // Both URLs are written by the deploy workflow, which knows the built
-    // filenames. gradecore goes first and ragevallab installs with deps off:
-    // the wheel declares `gradecore @ git+https://...`, and micropip tries to
-    // parse that as a wheel filename and dies. Installing the dependency
-    // ourselves means it never has to resolve the git URL.
-    // Both URLs are written by pages.yml, which knows the built filenames.
+    // Both URLs are written into wheel.js by scripts/build_site.sh, which knows the
+    // built filenames.
     // gradecore goes first and ragevallab installs with deps off, so micropip does
     // not resolve gradecore again from the network. That makes this page
     // responsible for the version, so it checks it: the installed gradecore must be
@@ -57,10 +53,7 @@ if _pins != ["gradecore==" + _gc] or _gc != _PINNED_GRADECORE:
 import json
 from ragevallab.data import SAMPLE_DOCS, EVAL_SET, PLANTED
 from ragevallab.pipeline import RagPipeline
-from ragevallab.evals import faithfulness, evaluate, FAITHFULNESS_THRESHOLD
-# The tokenizer moved to gradecore with the grounding metric and is public there
-# now; importing it from ragevallab.evals silently broke this page.
-from gradecore.grounding import content_tokens
+from ragevallab.evals import grade_answer
 from ragevallab.cli import run_eval
 import ragevallab
 
@@ -75,18 +68,12 @@ def eval_json():
     return json.dumps(run.to_dict())
 
 def score_json(question, answer):
-    """Retrieve real context for the question, then score the user's answer against it."""
+    """Retrieve real context for the question, then grade the user's answer against it
+    with the package's own grade_answer (the same flag the eval harness uses)."""
     ans = PIPE.answer(question, k=4)
-    supported = set()
-    for c in ans.contexts:
-        supported |= set(content_tokens(c))
-    toks = [{"t": t, "grounded": t in supported} for t in content_tokens(answer)]
-    f = faithfulness(answer, ans.contexts)
+    g = grade_answer(answer, ans.contexts)
     return json.dumps({
-        "faithfulness": round(f, 3),
-        "threshold": FAITHFULNESS_THRESHOLD,
-        "flagged": f < FAITHFULNESS_THRESHOLD,
-        "tokens": toks,
+        **g,
         "retrieved": ans.retrieved,
         "contexts": ans.contexts,
         "version": ragevallab.__version__,
@@ -185,7 +172,11 @@ async function score() {
   btn.disabled = true;
   const q = $("q").value.trim();
   const a = $("a").value.trim();
-  if (!q || !a) { btn.disabled = false; return; }
+  if (!q || !a) {
+    $("verdict").innerHTML = `<div class="verdict">Write a question and an answer to score.</div>`;
+    btn.disabled = false;
+    return;
+  }
   try {
     const r = JSON.parse(
       await py.runPythonAsync(`score_json(${JSON.stringify(q)}, ${JSON.stringify(a)})`)
@@ -193,11 +184,13 @@ async function score() {
     const ungrounded = r.tokens.filter((t) => !t.grounded);
     $("verdict").innerHTML = `
       <div class="verdict ${r.flagged ? "bad" : "ok"}">
-        <h3>${r.flagged ? "🚩 Flagged as a hallucination" : "✓ Grounded"}</h3>
+        <h3>${r.unscorable.length ? "🚩 Flagged: not scorable" : r.flagged ? "🚩 Flagged as a hallucination" : "✓ Grounded"}</h3>
+        ${r.unscorable.length ? `<div style="margin-bottom:8px">These words are not ASCII, so the grader cannot read them: <b>${esc(r.unscorable.slice(0, 8).join(", "))}</b>. The answer is flagged rather than scored.</div>` : ""}
+        ${r.retrieved.length ? "" : `<div style="margin-bottom:8px">Retrieval found nothing relevant to this question, so there is no context to support any word.</div>`}
         <div style="font-family:var(--mono);font-size:13px;color:var(--fg-dim)">
           faithfulness = <span class="${tone(r.faithfulness)}"><b>${r.faithfulness}</b></span>
           &nbsp;·&nbsp; threshold = ${r.threshold}
-          &nbsp;·&nbsp; retrieved: <span style="color:var(--amber-ink)">${esc(r.retrieved.join(", "))}</span>
+          &nbsp;·&nbsp; retrieved: <span style="color:var(--amber-ink)">${esc(r.retrieved.join(", ") || "nothing")}</span>
         </div>
         <div style="margin-top:12px">${r.tokens
           .map((t) => `<span class="tok ${t.grounded ? "g" : "u"}">${esc(t.t)}</span>`)

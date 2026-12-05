@@ -1,15 +1,15 @@
 # Run the RAG service (and, alongside it, a real pgvector Postgres).
 #
 #   docker compose up --build api        # service on :8000  (POST /query, /eval)
-#   docker compose up -d db              # just the pgvector database, e.g. for
-#                                        # DATABASE_URL=postgresql://rag:rag@localhost:5432/rag
+#   docker compose up -d db              # just the pgvector database, for
+#                                        # tests/test_pgvector.py (see README)
 #   docker compose run --rm eval         # run the offline eval once, print the report
 #
 # /query and /eval use the dependency-free in-memory pipeline, so the service
-# needs no database; `db` is here for exercising the PgVectorStore path.
+# needs no database; `db` is here for exercising the standalone PgVectorStore.
 services:
   db:
-    image: pgvector/pgvector:pg16
+    image: pgvector/pgvector:pg16@sha256:484e838076e04939d27d3e176e91c86eea96236126023be8d3059761122e579f
     environment:
       POSTGRES_USER: rag
       POSTGRES_PASSWORD: rag

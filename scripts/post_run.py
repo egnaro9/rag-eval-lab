@@ -28,17 +28,24 @@ string on a command line lands in shell history and in CI logs.
 Exit codes: --url with no EVAL_HISTORY_WRITE_KEY exits 0 and posts nothing (forks
 and pull requests get no secrets). --db with no DATABASE_URL exits 1, because its
 only caller runs on main, where the secret must exist. Any 2xx response counts as
-stored and is never re-posted. Server responses are printed truncated, with the
-write key redacted, since a misbehaving server may echo it back.
+stored and is never re-posted, even if its body is not valid UTF-8. Server responses
+are printed truncated, with the write key redacted in every form a misbehaving server
+might echo it in (raw, percent-encoded in either case, form-encoded, base64 at any
+alignment, hex); a body that still decodes to the key after that is withheld whole.
+A missing or malformed --file is exit 2 with a one-line reason.
 """
 from __future__ import annotations
 
 import argparse
+import base64
+import binascii
 import json
 import os
+import re
 import sys
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 
 # The free tier sleeps after ~15 minutes idle and takes ~30-50s to wake, so the
@@ -58,16 +65,58 @@ def post(url: str, key: str, payload: dict) -> tuple[int, str]:
     )
     try:
         with urllib.request.urlopen(req, timeout=TIMEOUT) as r:
-            return r.status, r.read().decode()
+            # errors="replace": a 2xx is stored whatever its body looks like. A strict decode
+            # raised here, the 2xx was treated as no response, and the run was re-posted.
+            return r.status, r.read().decode("utf-8", errors="replace")
     except urllib.error.HTTPError as e:
         # A 4xx is the server saying no. Retrying it would just be rude.
-        return e.code, e.read().decode()
+        return e.code, e.read().decode("utf-8", errors="replace")
+
+
+def _b64_cores(secret: bytes) -> list[str]:
+    """Substrings that appear in ANY base64 text whose decoded bytes contain ``secret``.
+
+    base64 works in 3-byte groups, so the same secret encodes differently depending on where
+    it starts. For each of the three alignments, drop the characters that also depend on the
+    neighbouring bytes and keep the stable middle. Standard and URL-safe alphabets both.
+    """
+    cores = []
+    for off in range(3):
+        enc = base64.b64encode(b"\0" * off + secret + b"\0\0").decode()
+        first = (off * 4 + 2) // 3          # first char that depends only on the secret
+        last = ((off + len(secret)) * 4) // 3   # chars after this mix in the trailing pad
+        core = enc[first:last]
+        if len(core) >= 6:
+            cores += [core, core.replace("+", "-").replace("/", "_")]
+    return cores
+
+
+def _key_forms(key: str) -> list[str]:
+    b = key.encode("utf-8", errors="surrogatepass")
+    forms = {key, urllib.parse.quote(key), urllib.parse.quote(key, safe=""),
+             urllib.parse.quote_plus(key), b.hex(), b.hex().upper(), *_b64_cores(b)}
+    return sorted((f for f in forms if f), key=len, reverse=True)
+
+
+def _contains_key(text: str, key: str) -> bool:
+    """Does ``text`` still carry the key after up to three rounds of URL decoding?"""
+    for _ in range(3):
+        if key in text or key.lower() in text.lower():
+            return True
+        nxt = urllib.parse.unquote_plus(text)
+        if nxt == text:
+            break
+        text = nxt
+    return False
 
 
 def _safe(body: str, key: str, limit: int = 300) -> str:
-    """A server body fit for a CI log: the key redacted, length bounded."""
+    """A server body fit for a CI log: the key redacted in every encoding, length bounded."""
     if key:
-        body = body.replace(key, "[redacted]")
+        for form in _key_forms(key):
+            body = re.sub(re.escape(form), "[redacted]", body, flags=re.IGNORECASE)
+        if _contains_key(body, key):
+            body = f"[response withheld: it still contained the key after redaction, {len(body)} chars]"
     return body if len(body) <= limit else body[:limit] + f"... ({len(body)} chars)"
 
 
@@ -158,8 +207,16 @@ def main() -> int:
         print("need --db or --url", file=sys.stderr)
         return 2
 
-    with open(args.file, encoding="utf-8") as fh:
-        payload = json.load(fh)
+    try:
+        with open(args.file, encoding="utf-8") as fh:
+            payload = json.load(fh)
+    except (OSError, ValueError) as e:
+        print(f"post_run: error: cannot read {args.file}: {type(e).__name__}", file=sys.stderr)
+        return 2
+    if not isinstance(payload, dict):
+        print(f"post_run: error: {args.file} is not a JSON object (an eval_run.json is one)",
+              file=sys.stderr)
+        return 2
     if args.label:
         payload["label"] = args.label[:200]
     if args.git_sha:

@@ -39,7 +39,9 @@ class BM25Index:
 
     k1 controls term-frequency saturation (how fast repeated terms stop helping);
     b controls length normalisation (how much a long document is penalised).
-    The 1.5 / 0.75 defaults are the standard ones the reference scores use.
+    1.5 / 0.75 are common textbook defaults. The published SciFact baseline came from
+    Elasticsearch, whose Lucene BM25 defaults to k1=1.2 with its own English analyzer, so
+    the configurations are close, not identical.
     """
 
     k1: float = 1.5

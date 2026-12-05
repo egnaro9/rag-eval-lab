@@ -7,7 +7,8 @@ testing: make the check something a machine can run the same way every time.
 
 Metrics
 -------
-- ``precision_at_k`` / ``recall_at_k`` : retrieval quality vs. gold chunk ids.
+- ``precision_at_k`` / ``recall_at_k`` : retrieval quality vs. gold chunk ids
+                                         (precision divides by k, as BEIR does).
 - ``ndcg_at_k``                       : rank-aware retrieval quality; what the
                                          published benchmarks report, so the
                                          number can be compared to theirs.
@@ -21,6 +22,7 @@ Metrics
 from __future__ import annotations
 
 import math
+import re
 from dataclasses import asdict, dataclass, field
 from typing import Callable, Dict, List, Sequence
 
@@ -28,7 +30,13 @@ from typing import Callable, Dict, List, Sequence
 # deterministic, no-LLM-judge core that model-drift and the crash-test platform
 # use. It was extracted verbatim (identical tokenizer, stoplist and math), so the
 # SciFact numbers below are unchanged; this repo just no longer keeps its own copy.
-from gradecore.grounding import FAITHFULNESS_THRESHOLD, grounding_score
+from gradecore.grounding import FAITHFULNESS_THRESHOLD, content_tokens, grounding_score
+
+_WORD_RE = re.compile(r"[^\W_]+")
+
+UNSCORABLE_NOTE = ("UNSCORABLE: the answer has non-ASCII words ({words}). gradecore 0.10.3 "
+                   "only reads [a-z0-9] tokens, so they cannot be checked; flagged rather "
+                   "than scored as grounded.")
 
 
 def _check_k(k: object) -> int:
@@ -62,7 +70,9 @@ def precision_at_k(retrieved_ids: Sequence[str], gold_ids: Sequence[str], k: int
         return 0.0
     gold = set(gold_ids)
     hits = sum(1 for i in top if i in gold)
-    return hits / len(top)
+    # BEIR's definition: hits / k. Dividing by the number returned reported one right document
+    # out of one as precision@10 = 1.0.
+    return hits / k
 
 
 def recall_at_k(retrieved_ids: Sequence[str], gold_ids: Sequence[str], k: int) -> float:
@@ -116,6 +126,43 @@ def faithfulness(answer_text: str, contexts: Sequence[str]) -> float:
     return grounding_score(answer_text, contexts)
 
 
+def unscorable_words(text: str) -> List[str]:
+    """Words the grader cannot see: any word with a non-ASCII letter or digit.
+
+    gradecore 0.10.3 tokenizes with ``[a-z0-9]+``, so "最冷" ("coldest") or the "é" in
+    "planète" simply vanish and cannot lower the score. Symbols and emoji are not words.
+    """
+    return [w for w in dict.fromkeys(_WORD_RE.findall(text)) if not w.isascii()]
+
+
+def grade_answer(answer_text: str, contexts: Sequence[str],
+                 threshold: float = FAITHFULNESS_THRESHOLD) -> dict:
+    """Faithfulness plus the flag, with the per-word view the demo shows.
+
+    An answer with words the grader cannot read is flagged as unscorable, whatever its score,
+    until gradecore can tokenize them.
+    """
+    f = faithfulness(answer_text, contexts)
+    unscorable = unscorable_words(answer_text)
+    supported: set = set()
+    for c in contexts:
+        supported |= set(content_tokens(c))
+    return {
+        "faithfulness": round(f, 3),
+        "threshold": threshold,
+        "flagged": f < threshold or bool(unscorable),
+        "unscorable": unscorable,
+        "tokens": [{"t": t, "grounded": t in supported} for t in content_tokens(answer_text)],
+    }
+
+
+def _note(base: str, unscorable: List[str]) -> str:
+    if not unscorable:
+        return base
+    extra = UNSCORABLE_NOTE.format(words=", ".join(unscorable[:5]))
+    return f"{base} {extra}" if base else extra
+
+
 @dataclass
 class CaseResult:
     q: str
@@ -159,8 +206,8 @@ def evaluate(
         p = precision_at_k(ans.retrieved, gold, k)  # type: ignore[attr-defined]
         r = recall_at_k(ans.retrieved, gold, k)  # type: ignore[attr-defined]
         cite = citation_present(ans.citations)  # type: ignore[attr-defined]
-        faith = faithfulness(ans.text, ans.contexts)  # type: ignore[attr-defined]
-        flagged = faith < faithfulness_threshold
+        g = grade_answer(ans.text, ans.contexts, faithfulness_threshold)  # type: ignore[attr-defined]
+        faith, flagged = faithfulness(ans.text, ans.contexts), g["flagged"]  # type: ignore[attr-defined]
         cases.append(
             CaseResult(
                 q=q,
@@ -174,7 +221,7 @@ def evaluate(
                     "faithfulness": round(faith, 3),
                 },
                 flagged=flagged,
-                note=item.get("note", ""),
+                note=_note(item.get("note", ""), g["unscorable"]),
             )
         )
 

@@ -6,18 +6,46 @@ retrieved chunk with a citation), so the whole pipeline runs offline. Set
 """
 from __future__ import annotations
 
+import math
 import os
 import re
+from collections import Counter
 from dataclasses import dataclass, field
 from typing import Dict, List, Optional
 
-from gradecore.grounding import content_tokens
+from gradecore.grounding import STOPWORDS
 
 from .embedder import TfidfEmbedder, tokenize
 from .store import InMemoryVectorStore, Record
 
 # What the extractive answerer says when retrieval found nothing it can stand on.
 ABSTAIN_TEXT = "I don't have information to answer that."
+
+# The relevance gate. A retrieved chunk counts as evidence for a question only when it covers at
+# least MIN_RELEVANCE of the question's informative words, weighted by IDF (see relevance()).
+#
+# Calibrated on tests/test_relevance_gate.py: on the demo corpus the best off-topic question
+# ("Is water wet?") reaches 0.43 and the weakest on-topic paraphrase reaches 0.75; every eval
+# question reaches 1.0. 0.5 sits between them. It is a lexical gate, so it inherits lexical
+# limits: no stemming ("supports" does not match "support") and no synonyms.
+MIN_RELEVANCE = 0.5
+
+# Question words carry no topic. gradecore's stoplist covers articles and pronouns, not these.
+_QUESTION_WORDS = frozenset({
+    "what", "which", "who", "whom", "whose", "when", "where", "why", "how", "does", "do",
+    "did", "has", "have", "had", "most", "about", "tell", "me", "there", "any", "much",
+    "many", "not", "no", "yes", "if", "please",
+})
+_STOP = STOPWORDS | _QUESTION_WORDS
+
+# Unicode-aware words for the QUESTION side. The corpus side is [a-z0-9] (the lab tokenizer),
+# so a word in another script can never match it and therefore counts as unmatched, rather
+# than vanishing and leaving only a common word like "planet" behind.
+_WORD_RE = re.compile(r"[^\W_]+")
+
+
+def _query_terms(text: str) -> List[str]:
+    return [w for w in _WORD_RE.findall(text.lower()) if w not in _STOP]
 
 
 @dataclass
@@ -55,6 +83,8 @@ class RagPipeline:
         self.embedder = embedder or TfidfEmbedder()
         self.store = InMemoryVectorStore()
         self.chunks: Dict[str, Chunk] = {}
+        self._df: Counter = Counter()      # chunk document frequency, for the relevance gate
+        self._n = 0
 
     def ingest(self, docs: Dict[str, str], max_sentences: int = 2) -> "RagPipeline":
         all_chunks: List[Chunk] = []
@@ -65,7 +95,32 @@ class RagPipeline:
         for c in all_chunks:
             self.chunks[c.id] = c
             self.store.add(c.id, c.text, self.embedder.transform(c.text), {"doc_id": c.doc_id})
+            self._df.update(set(tokenize(c.text)))
+        self._n += len(all_chunks)
         return self
+
+    def _idf(self, term: str) -> float:
+        return math.log((1 + self._n) / (1 + self._df.get(term, 0))) + 1.0
+
+    def _common(self, term: str) -> bool:
+        """In more than half of the chunks: "planet", "sun", "solar", "system" here. Such a
+        word says nothing about which chunk answers a question, so it is not evidence."""
+        return self._n >= 2 and 2 * self._df.get(term, 0) > self._n
+
+    def relevance(self, query: str, record: Record) -> float:
+        """IDF-weighted share of the question's informative words that ``record`` contains.
+
+        Informative = not a stopword, not a question word, not corpus-common. A word the corpus
+        has never seen gets the highest IDF, so a question about something absent ("Pluto",
+        "moons") cannot be carried by the one familiar word next to it. 0.0 when the question
+        has no informative words at all ("planet sun solar system").
+        """
+        terms = [t for t in dict.fromkeys(_query_terms(query)) if not self._common(t)]
+        if not terms:
+            return 0.0
+        have = set(tokenize(record.text))
+        total = sum(self._idf(t) for t in terms)
+        return sum(self._idf(t) for t in terms if t in have) / total
 
     def retrieve(self, query: str, k: int = 4) -> List[Record]:
         if not len(self.store):
@@ -74,26 +129,24 @@ class RagPipeline:
         return [rec for rec, _score in self.store.search(qvec, k=k)]
 
     def answer(self, query: str, k: int = 4) -> Answer:
-        # Cosine similarity ranks every chunk, so a top-k exists even for a query that shares
-        # nothing with the corpus but "the". A hit only counts as evidence when it shares at
-        # least one CONTENT word (gradecore's stoplist) with the query. With no such hit the
-        # answerer abstains instead of citing an unrelated chunk.
-        wanted = set(content_tokens(query))
-        records = [r for r in self.retrieve(query, k=k)
-                   if wanted & set(content_tokens(r.text))]
+        # Similarity ranks every chunk, so a top-k exists even for a question the corpus cannot
+        # answer. The answerer cites the best-ranked chunk that passes the relevance gate; when
+        # none does it abstains, with no citation and no retrieved chunks. When it answers, the
+        # full top-k is returned, so the retrieval metrics score the real ranking.
+        records = self.retrieve(query, k=k)
+        best = next((r for r in records if self.relevance(query, r) >= MIN_RELEVANCE), None)
+        if best is None:
+            return Answer(query=query, text=ABSTAIN_TEXT)
         contexts = [r.text for r in records]
         retrieved_ids = [r.id for r in records]
         backend = os.environ.get("RAG_LLM", "extractive")
-        if backend == "openai" and records:  # pragma: no cover - real path
+        if backend == "openai":  # pragma: no cover - real path
             text = _openai_answer(query, contexts)
             citations = retrieved_ids[:2]
-        elif records:
-            # Deterministic extractive answer: best chunk, cited.
-            text = records[0].text
-            citations = [records[0].id]
         else:
-            text = ABSTAIN_TEXT
-            citations = []
+            # Deterministic extractive answer: the best relevant chunk, cited.
+            text = best.text
+            citations = [best.id]
         return Answer(
             query=query,
             text=text,

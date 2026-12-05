@@ -63,6 +63,63 @@ jobs:
           print("OK: eval harness flagged the planted hallucination")
           PY
 
+  # The browser demo is published by pages.yml, which runs only after this workflow passes and
+  # publishes the site THIS job built, byte for byte. So everything the page depends on is
+  # checked here: the wheel is built with hash-pinned tools, installed into a clean venv, the
+  # whole suite runs against the installed copy (the source tree is moved away so it cannot be
+  # imported instead), and the assembled site is booted in headless Chromium.
+  demo:
+    name: the wheel the demo ships is built, tested and booted
+    needs: test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
+        with:
+          python-version: "3.12"
+      - name: Build the wheel with pinned, hash-checked tools; fetch the pinned gradecore
+        run: |
+          set -euo pipefail
+          python -m pip install --require-hashes -r ci/build-requirements.txt
+          python -m build --no-isolation --wheel --outdir dist .
+          python -m pip download --no-deps --only-binary=:all: --dest dist "gradecore==0.10.3"
+          echo "9ab5634e74dda8213a0c2ba49afc9821f180c145eddcfc581f7345769233ff7c  dist/gradecore-0.10.3-py3-none-any.whl" | sha256sum -c -
+      - name: Fetch SciFact (same archive and checksum as the test job)
+        run: |
+          set -euo pipefail
+          curl -fsSL -o scifact.zip "https://public.ukp.informatik.tu-darmstadt.de/thakur/BEIR/datasets/scifact.zip"
+          echo "536e14446a0ba56ed1398ab1055f39fe852686ecad24a6306c80c490fa8e0165  scifact.zip" | sha256sum -c -
+          unzip -o -q scifact.zip
+          rm scifact.zip
+      - name: Run the whole suite against the INSTALLED wheel, not the checkout
+        run: |
+          set -euo pipefail
+          python -m venv /tmp/wheelenv
+          /tmp/wheelenv/bin/pip install --no-deps dist/gradecore-0.10.3-py3-none-any.whl
+          WHEEL=$(ls dist/ragevallab-*.whl)
+          /tmp/wheelenv/bin/pip install "${WHEEL}[dev,api]"
+          mv ragevallab /tmp/source-ragevallab-moved-away
+          LOC=$(/tmp/wheelenv/bin/python -c "import ragevallab; print(ragevallab.__file__)")
+          echo "testing $LOC"
+          case "$LOC" in /tmp/wheelenv/*/site-packages/ragevallab/*) ;;
+            *) echo "::error::imported $LOC, not the installed wheel"; exit 1;; esac
+          /tmp/wheelenv/bin/pytest -q -p no:cacheprovider
+          mv /tmp/source-ragevallab-moved-away ragevallab
+      - name: Assemble the demo site from those exact wheels
+        run: scripts/build_site.sh dist site
+      - name: Boot the site in headless Chromium (pinned Playwright)
+        run: |
+          set -euo pipefail
+          python -m pip install "playwright==1.65.3"
+          python -m playwright install --with-deps chromium
+          python scripts/demo_smoke.py site
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: demo-site
+          path: site
+          if-no-files-found: error
+          retention-days: 30
+
   # A Dockerfile nobody builds is a promise, not an artifact. This repo shipped
   # one for months with nothing checking it, which is the exact shape of problem
   # the rest of the repo exists to argue against, so it gets built, and the
@@ -156,7 +213,7 @@ jobs:
     runs-on: ubuntu-latest
     services:
       db:
-        image: pgvector/pgvector:pg16
+        image: pgvector/pgvector:pg16@sha256:484e838076e04939d27d3e176e91c86eea96236126023be8d3059761122e579f
         env:
           POSTGRES_USER: rag
           POSTGRES_PASSWORD: rag

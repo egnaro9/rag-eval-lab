@@ -1,7 +1,8 @@
 # The lab core is stdlib-only plus one PyPI dependency (gradecore). This image adds
 # the optional HTTP service (api) and the dev extra (pytest) so `docker run ... pytest`
 # works too. Nothing here needs git: gradecore is a pinned PyPI release.
-FROM python:3.12-slim
+# Pinned by digest (python:3.12-slim as of 2026-12-05): a tag moves, a digest does not.
+FROM python:3.12-slim@sha256:5b5fe805d367f8f5a359ded6ab2652b7f9a206453ee6ee789c0045ba6ec15016
 
 WORKDIR /app
 COPY . /app
